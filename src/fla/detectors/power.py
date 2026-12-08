@@ -42,6 +42,8 @@ class BatteryDetector(Detector):
         cells = _cell_count(log, st["max"])
         per_cell_min = st["min"] / cells
         per_cell_max = st["max"] / cells
+        # 判定用 P05（稳健低值）：单点最低值会被大电流机动的瞬时压降带偏
+        per_cell_p05 = st["p05"] / cells
 
         # 电压下降速率
         dt = np.diff(v.t)
@@ -52,14 +54,12 @@ class BatteryDetector(Detector):
         ev = [f"电压：最高 {st['max']:.2f} V，最低 {st['min']:.2f} V（推断 {cells}S，"
               f"单芯 {per_cell_min:.2f}–{per_cell_max:.2f} V）",
               f"电压最低点出现在 {fmt_t(st['argmin_t'], log.t_end)}"]
-        sev_ = sev(per_cell_min, CELL_WARN_V, CELL_CRIT_V, higher_is_worse=False)
-        ev.append(f"最大电压下降速率：{min_rate:.2f} V/s"
-                  + ("（瞬时压降，通常由大电流机动引起）" if min_rate <= -1.5 else ""))
-        # 电压瞬时压降本身不足以判定电池故障，只在单芯电压已经偏低时升级严重度
-        if min_rate <= -3.0 and sev_ != "info":
-            sev_ = "critical" if sev_ == "warn" and per_cell_min < CELL_WARN_V else sev_
-        elif min_rate <= -1.5 and sev_ == "info" and per_cell_min < 3.7:
+        sev_ = sev(per_cell_p05, CELL_WARN_V, CELL_CRIT_V, higher_is_worse=False)
+        # 持续 ≥5s 低于 3.5 V/cell 才算低压；单点压降（大电流机动）不判故障
+        if sev_ == "info" and v.below(CELL_WARN_V * cells, min_dur=5.0):
             sev_ = "warn"
+        ev.append(f"单芯 P05 {per_cell_p05:.2f} V，最大电压下降速率 {min_rate:.2f} V/s"
+                  + ("（瞬时压降，通常由大电流机动引起）" if min_rate <= -1.5 else ""))
 
         pct = log.get("bat.pct")
         if pct is not None and len(pct):
@@ -78,7 +78,7 @@ class BatteryDetector(Detector):
         if sev_ == "info":
             return []
         concl = ("电池电压已跌到单芯 3.3 V 以下的危险区间，电调/飞控可能欠压复位（brownout），"
-                 "动力输出会突然衰减。" if per_cell_min < CELL_CRIT_V else
+                 "动力输出会突然衰减。" if per_cell_p05 < CELL_CRIT_V else
                  "电池电压偏低或下降过快，续航/动力余量不足，重载机动时容易触发低压保护。")
         return [Finding(self.id, self.title, self.category, sev_,
                         t_start=st["argmin_t"], t_end=st["argmin_t"],

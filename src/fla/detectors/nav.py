@@ -48,12 +48,26 @@ class GpsQualityDetector(Detector):
                 sev_ = "critical" if sev_ == "warn" else sev_
 
         fix = log.get("gps.fix")
-        if fix is not None:
+        if fix is not None and len(fix):
             # ArduPilot: 0=无,1=无定位,2=2D,3=3D,4=DGPS,5=RTK浮点,6=RTK固定
-            bad = fix.below(3.0, min_dur=2.0)
-            if bad:
-                sev_ = "critical"
-                ev.append(f"定位状态低于 3D 的时段：{span([a for a, _ in bad], log.t_end)}")
+            # 只看解锁（飞行）时段：开机搜星前的 fix<3 是正常过程，不能算故障。
+            bad_s, armed_s = 0.0, 0.0
+            for a, b in log.armed_intervals():
+                armed_s += max(0.0, b - a)
+                seg = fix.window(a, b)
+                if len(seg):
+                    # fix 是整数（3=3D 为正常），"低于 3D" 即 fix<=2；below() 是 <=，故传 2.0
+                    bad_s += sum(max(0.0, e - s) for s, e in seg.below(2.0, min_dur=2.0))
+            frac = bad_s / armed_s if armed_s > 0 else 0.0
+            if bad_s >= 5.0 or frac >= 0.05:
+                # 真丢了 3D：持续够久、占比够高，或卫星/HDOP 同时变差，才升 critical
+                hard = (bad_s >= 10.0 or frac >= 0.15 or st["p05"] < 5
+                        or (hdop is not None and hdop.stat()["p95"] > 2.0))
+                sev_ = "critical" if hard else "warn"
+                ev.append(f"飞行中定位状态低于 3D：累计 {bad_s:.0f} s（占解锁 {frac * 100:.0f}%）")
+            elif bad_s > 0:
+                ev.append(f"定位状态短暂低于 3D：累计 {bad_s:.1f} s"
+                          "（正常切换/丢星瞬间，不计故障）")
 
         # 位置跳变（GPS 欺骗/多路径）
         lat, lng = log.get("pos.lat"), log.get("pos.lng")

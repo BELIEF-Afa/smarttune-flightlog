@@ -151,9 +151,16 @@ def _autopsy_card(ap):
             '调参看「还能不能调」；分数越高越危险，不是事故概率。</p></div>')
 
 
+def track_svg(t):
+    """航迹折线 SVG（自包含，无底图）。"""
+    path = (t or {}).get('path') or []
+    return svgplot.track_plot(path) if len(path) >= 2 else ''
+
+
 def _track_card(t):
     if not t:
         return ''
+    svg = t.get('svg') or track_svg(t)
     alt = ''
     ar = t.get('alt_range_m')
     if ar:
@@ -161,7 +168,7 @@ def _track_card(t):
     spd = ''
     if t.get('max_speed_ms') is not None:
         spd = ' · 最高地速 %s m/s' % t['max_speed_ms']
-    return ('<div class="card"><h2>航迹</h2>'
+    return ('<div class="card"><h2>航迹</h2>' + svg +
             '<table><tr><th>起点</th><th>最远</th><th>航迹长</th><th>终点偏移</th></tr>'
             '<tr><td>%.6f, %.6f</td><td>%s m</td><td>%s m</td><td>%s m</td></tr></table>'
             '<p class="foot">最远 %s m%s%s；经纬度为 WGS-84。</p></div>'

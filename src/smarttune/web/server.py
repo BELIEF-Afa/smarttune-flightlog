@@ -63,10 +63,12 @@ def extract_charts(html):
     charts = []
     for m in re.finditer(r"<h2>(.*?)</h2>(.*?)(?=<h2>|$)", html, re.S):
         title = re.sub(r"<.*?>", "", m.group(1)).strip()
+        if title not in CHART_ORDER:      # 只取波形章节；航迹/事故判读另有专门区块
+            continue
         sm = re.search(r"<svg.*?</svg>", m.group(2), re.S)
         if sm:
             charts.append({"title": title, "svg": sm.group(0)})
-    charts.sort(key=lambda c: CHART_ORDER.index(c["title"]) if c["title"] in CHART_ORDER else 99)
+    charts.sort(key=lambda c: CHART_ORDER.index(c["title"]))
     return charts
 
 

@@ -25,6 +25,11 @@ def _track(tf):
         out["alt_range_m"] = [round(tf["alt_min"], 1), round(tf["alt_max"], 1)]
     if "max_speed_ms" in tf:
         out["max_speed_ms"] = round(tf["max_speed_ms"], 1)
+    la, lo = tf.get("lat"), tf.get("lng")
+    if la is not None and lo is not None and len(la):
+        n = len(la)
+        step = max(1, n // 300)
+        out["path"] = [[round(float(la[i]), 6), round(float(lo[i]), 6)] for i in range(0, n, step)]
     return out
 
 

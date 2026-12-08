@@ -122,6 +122,21 @@ function render(d) {
       <div class="panel" style="margin-top:10px">${fs || '<div class="frow">未触发任何事故检测规则。</div>'}${sk}</div></div>`);
   }
 
+  if (ap && ap.track) {
+    const t = ap.track;
+    const extra = [
+      t.alt_range_m ? "高度 " + t.alt_range_m[0] + "–" + t.alt_range_m[1] + " m" : "",
+      t.max_speed_ms != null ? "最高地速 " + t.max_speed_ms + " m/s" : "",
+      "WGS-84",
+    ].filter(Boolean).join(" · ");
+    parts.push(`<div class="section"><h3>航迹</h3><div class="panel">
+      ${t.svg || ""}
+      <table style="margin-top:10px"><thead><tr><th>起点</th><th>最远</th><th>航迹长</th><th>终点偏移</th></tr></thead>
+      <tbody><tr><td>${t.home[0].toFixed(6)}, ${t.home[1].toFixed(6)}</td><td>${t.max_range_m} m</td><td>${t.path_m} m</td><td>${t.final_offset_m} m</td></tr></tbody></table>
+      <div class="frow" style="color:var(--muted);margin-top:6px">${extra}</div>
+    </div></div>`);
+  }
+
   if (s.checks && s.checks.length) {
     parts.push(`<div class="section"><h3>数据质量门</h3><div class="panel">${s.checks
       .map(

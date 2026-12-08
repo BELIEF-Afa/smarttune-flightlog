@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SmartTune · 飞行日志分析</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">ST</div>
+      <div><h1>SmartTune</h1><p>飞行日志分析</p></div>
+    </div>
+    <div class="sidebar-head"><span>日志</span><button id="refresh">刷新</button></div>
+    <div id="logList" class="log-list"></div>
+    <label class="upload">
+      <input id="fileInput" type="file" accept=".bin" hidden>
+      <span>＋ 上传 .bin 日志</span>
+    </label>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <div id="selectedInfo" class="selected-info">选择左侧日志开始分析</div>
+      <div class="actions">
+        <input id="aircraft" placeholder="机体编号（可选）">
+        <button id="analyzeBtn" class="primary" disabled>开始分析</button>
+      </div>
+    </header>
+    <section id="content" class="content">
+      <div class="empty">← 选一份日志，点「开始分析」</div>
+    </section>
+  </main>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

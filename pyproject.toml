@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smarttune"
-version = "0.5.0"
-description = "ArduPilot 日志离线分析：事故判读 + 质量门 + 振动 + 速率环 + 参数体检"
+version = "0.6.0"
+description = "ArduPilot 日志离线分析：质量门、振动、速率环、参数体检"
 readme = "README.md"
 requires-python = ">=3.8"
-dependencies = ["numpy", "pymavlink"]
+dependencies = ["numpy"]
 
 [project.scripts]
 smarttune = "smarttune.cli:main"

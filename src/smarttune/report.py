@@ -111,72 +111,7 @@ ul{margin:6px 0 0 18px;padding:0}li{margin:2px 0;font-size:13.5px}
 """ % dict(ok=config.COLOR['ok'], warn=config.COLOR['warn'], fail=config.COLOR['fail'], info=config.COLOR['info'])
 
 
-_SEV_CLS = {'critical': 'major', 'warn': 'warn', 'info': 'info'}
-
-
-def _autopsy_card(ap):
-    """事故判读卡片（fla 引擎）。"""
-    if not ap:
-        return ''
-    if ap.get('error'):
-        return ('<div class="card"><h2>事故判读</h2>'
-                f'<p class="foot">fla 引擎未跑通：{_esc(ap["error"])}</p></div>')
-    score = ap.get('score') or 0
-    vc = config.COLOR['fail'] if score >= 25 else config.COLOR['warn'] if score >= 8 else config.COLOR['ok']
-    c = ap.get('counts') or {}
-    blocks = []
-    for f in (ap.get('findings') or []):
-        t = f.get('t_start')
-        when = f'{t:.1f} s' if t is not None else '全程'
-        lv = _SEV_CLS.get(f.get('severity'), 'info')
-        ev = ''.join(f'<li>{_esc(e)}</li>' for e in (f.get('evidence') or [])[:3])
-        concl = (f'<p><span class="k">判读：</span>{_esc(f["conclusion"])}</p>'
-                 if f.get('conclusion') else '')
-        blocks.append('<div class="find %s"><h3>%s <span class="k">@ %s</span></h3><ul>%s</ul>%s</div>'
-                      % (lv, _esc(f['title']), when, ev, concl))
-    body = ''.join(blocks) or '<p class="foot">未触发任何事故检测规则。</p>'
-    skipped = ap.get('skipped') or []
-    sk = ''
-    if skipped:
-        sk = '<p class="foot">未执行：' + '；'.join(
-            '%s（%s）' % (_esc(s['detector']), _esc(s['reason'])) for s in skipped) + '</p>'
-    head = ('<p class="verdict"><span class="pill" style="background:%s">%s</span>'
-            '<span class="foot" style="margin-left:8px">证据强度 %d/100 · 严重 %d / 警告 %d / 提示 %d</span></p>'
-            '<p style="margin:6px 0 0;font-size:13.5px;color:#37474f">%s</p>'
-            % (vc, _esc(ap.get('verdict', '—')), score,
-               c.get('critical', 0), c.get('warn', 0), c.get('info', 0),
-               _esc(ap.get('verdict_text', ''))))
-    return ('<div class="card"><h2>事故判读（fla 引擎）</h2>' + head + body + sk +
-            '<p class="foot" style="margin-top:8px">判读与调参是两条线：判读看「有没有出事」，'
-            '调参看「还能不能调」；分数越高越危险，不是事故概率。</p></div>')
-
-
-def track_svg(t):
-    """航迹折线 SVG（自包含，无底图）。"""
-    path = (t or {}).get('path') or []
-    return svgplot.track_plot(path) if len(path) >= 2 else ''
-
-
-def _track_card(t):
-    if not t:
-        return ''
-    svg = t.get('svg') or track_svg(t)
-    alt = ''
-    ar = t.get('alt_range_m')
-    if ar:
-        alt = ' · 高度 %s–%s m' % (ar[0], ar[1])
-    spd = ''
-    if t.get('max_speed_ms') is not None:
-        spd = ' · 最高地速 %s m/s' % t['max_speed_ms']
-    return ('<div class="card"><h2>航迹</h2>' + svg +
-            '<table><tr><th>起点</th><th>最远</th><th>航迹长</th><th>终点偏移</th></tr>'
-            '<tr><td>%.6f, %.6f</td><td>%s m</td><td>%s m</td><td>%s m</td></tr></table>'
-            '<p class="foot">最远 %s m%s%s；经纬度为 WGS-84。</p></div>'
-            % (t['home'][0], t['home'][1], t['max_range_m'], t['path_m'],
-               t['final_offset_m'], t['max_range_m'], alt, spd))
-
-
-def render(data, autopsy=None):
+def render(data):
     s = data['summary']
     ch = data['charts']
     m = s['meta']
@@ -199,9 +134,6 @@ def render(data, autopsy=None):
   </div>
   <div class="verdict"><span class="pill" style="background:{config.COLOR['fail'] if s['verdict'].startswith('不建议') else config.COLOR['ok']}">{_esc(s['verdict'])}</span></div>
 </div>''']
-
-    html.append(_autopsy_card(autopsy))
-    html.append(_track_card((autopsy or {}).get('track')))
 
     h = s.get('history')
     if h:

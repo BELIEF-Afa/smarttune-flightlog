@@ -150,7 +150,6 @@ class Handler(BaseHTTPRequestHandler):
                 "charts": extract_charts(res["html"]),
                 "report": html_name,
                 "param": res["param"],
-                "autopsy": res.get("autopsy"),
             })
         if path == "/api/upload":
             q = parse_qs(u.query)

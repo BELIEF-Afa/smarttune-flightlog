@@ -392,12 +392,28 @@ class EstopDetector(Detector):
             ev.append(f"急停时刻高度约 {alt:.1f} m")
         after = log.t_end - t0
         ev.append(f"急停后日志仅继续了 {after:.1f} s")
-        sev = merge_sev(*["critical" if (alt is None or alt > 2) else "warn" for _ in hits])
-        return [Finding(self.id, self.title, self.category, sev,
+
+        # 高度决定性质：地面(<1m)=上锁/测试；低空(1-2m)=轻微；空中(>2m)=坠机风险
+        if alt is None:
+            sev, where = "warn", ""
+        elif alt < 1.0:
+            sev, where = "info", "地面"
+        elif alt <= 2.0:
+            sev, where = "warn", "低空"
+        else:
+            sev, where = "critical", "空中"
+
+        if sev == "info":
+            concl = (f"电机在地面被主动切断（E-Stop 开关/指令），高度约 {alt:.1f} m，"
+                     "属于上锁/测试动作，不构成空中动力失效。若并非有意，检查 RC 通道映射与开关位置。")
+        else:
+            concl = ("电机被主动切断（E-Stop 开关/指令）。若发生在空中，"
+                     "多旋翼会立即失去全部升力、自由落体；这通常是"
+                     "飞手在发现失控后的最后手段，也可能是误触。")
+        title = f"{where}电机急停 (E-Stop)" if where else "电机急停 (E-Stop)"
+        return [Finding(self.id, title, self.category, sev,
                         t_start=t0, t_end=min(log.t_end, t0 + 10), evidence=ev,
-                        conclusion=("电机被主动切断（E-Stop 开关/指令）。若发生在空中，"
-                                    "多旋翼会立即失去全部升力、自由落体；这通常是"
-                                    "飞手在发现失控后的最后手段，也可能是误触。"),
+                        conclusion=concl,
                         confidence=0.95, refs=["MSG", "RCIN", "EV"])]
 
 

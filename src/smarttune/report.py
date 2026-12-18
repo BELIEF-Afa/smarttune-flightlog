@@ -179,8 +179,12 @@ def render(data):
         def _is_hold(g):
             sv = g.get('suggested')
             return isinstance(sv, str) and ('保持' in sv or '暂不改' in sv)
+        def _is_skip(g):
+            sv = g.get('suggested')
+            return isinstance(sv, str) and '暂不改' in sv
         act_s = [g for g in s['suggestions'] if not _is_hold(g)]
-        hold_s = [g for g in s['suggestions'] if _is_hold(g)]
+        hold_s = [g for g in s['suggestions'] if _is_hold(g) and not _is_skip(g)]
+        skip_s = [g for g in s['suggestions'] if _is_skip(g)]
         rows = ''
         for g in act_s:
             cur = g['current'] if isinstance(g['current'], str) else f'{g["current"]:g}'
@@ -189,7 +193,8 @@ def render(data):
                      f'<td>{_esc(cur)}</td><td><b>{_esc(newv)}</b></td>'
                      f'<td>{_esc(g["reason"])}</td><td>{_esc(g["confidence"])}</td></tr>')
         if not act_s:
-            rows = '<tr><td colspan="6" style="color:#2e7d32"><b>本趟没有要改的参数</b>（下面列出的都是「保持」）</td></tr>'
+            rows = ('<tr><td colspan="6" style="color:#2e7d32"><b>本趟没有要改的参数</b>'
+                    '（下面列出的是「保持」或「暂不改」）</td></tr>')
         hold_html = ''
         if hold_s:
             hold_txt = '、'.join(
@@ -198,6 +203,12 @@ def render(data):
                 for g in hold_s)
             hold_html = ('<p class="foot" style="margin-top:8px">另外 ' + str(len(hold_s))
                          + ' 项判定合格、<b>保持不变</b>：' + hold_txt + '</p>')
+        if skip_s:
+            skip_rows = ''.join(f'<li><code>{_esc(g["param"])}</code>：{_esc(g.get("reason", ""))}</li>'
+                                for g in skip_s)
+            hold_html += ('<p class="foot" style="margin-top:8px">另有 ' + str(len(skip_s))
+                          + ' 项因硬门槛<b>暂不改</b>（不是「合格」）：</p>'
+                          + '<ul class="foot" style="margin:4px 0 0 18px">' + skip_rows + '</ul>')
         html.append(f'''<div class="card"><h2>建议参数（单步）</h2>
         <table><tr><th>参数</th><th>含义</th><th>当前</th><th>建议</th><th>依据</th><th>把握</th></tr>{rows}</table>{hold_html}
         <p class="foot" style="margin-top:10px">规则按日志算出来的单步建议，不是标准答案。一次只改一项，改完复飞验证；

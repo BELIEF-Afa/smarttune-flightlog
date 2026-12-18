@@ -133,8 +133,9 @@ def imu_rate(log, inst=0):
 def imu_regularity(log, inst=0, seg=60.0):
     """记录间隔的规整度：总点数/总时长算出来的「平均采样率」会掩盖中途掉速。
 
-    返回 None 或 dict(p50_ms, p95_ms, max_ms, seg_med_hz, seg_min_hz, seg_min_at, drop)。
-    drop=True 表示有分段采样率低于全程中位的 70%，或相邻间隔 p95 > 2×中位。
+    返回 None 或 dict(p50_ms, p95_ms, max_ms, slow_frac, seg_med_hz, seg_min_hz, seg_min_at, drop)。
+    drop=True 表示有分段采样率低于全程中位的 70%，或相邻间隔 p95 > 1.5×中位
+    （快慢两档交替时 60 s 分段均值看不出来，所以必须看 slow_frac / p95 相对中位的倍数）。
     """
     rows = [r for r in log.by.get('IMU', []) if int(r[1]) == inst]
     if len(rows) < 30:
@@ -148,6 +149,7 @@ def imu_regularity(log, inst=0, seg=60.0):
     tt = t[:-1][ok]
     p50 = float(np.median(dt))
     p95 = float(np.percentile(dt, 95))
+    slow_frac = float(np.mean(dt > 1.5 * p50)) if p50 > 0 else 0.0
     t0 = t[0]
     rates = []
     for k in range(int((t[-1] - t0) // seg) + 1):
@@ -160,10 +162,11 @@ def imu_regularity(log, inst=0, seg=60.0):
     lo = min(rates, key=lambda x: x[1])
     hi = max(rates, key=lambda x: x[1])
     # 掉速判据：最低分段比最高分段低 20% 以上（平均采样率会被前面正常那段拉高，看不出来），
-    # 或相邻间隔 p95 > 1.5×中位
+    # 或相邻间隔 p95 > 1.5×中位（快慢两档交替时只有后者抓得到）
     drop = (lo[1] < 0.8 * hi[1]) or (p95 > 1.5 * p50)
     return dict(p50_ms=round(p50 * 1000, 2), p95_ms=round(p95 * 1000, 2),
                 max_ms=round(float(dt.max()) * 1000, 1),
+                slow_frac=round(slow_frac, 3),
                 seg_med_hz=round(med, 0), seg_min_hz=round(lo[1], 0), seg_min_at=round(lo[0], 0),
                 seg_max_hz=round(hi[1], 0), drop=bool(drop))
 
@@ -769,6 +772,18 @@ def step_response(log, rate, rc_sat_times=None, min_amp=20.0, std_pre=6.0, std_p
             if abs(amp) < min_amp or np.std(pre) > std_pre or np.std(post) > std_post_ratio * abs(amp):
                 out['rejected'] += 1
                 continue
+            # 阶跃 ≠ 脉冲：指令起跳后要在新值上「停住」（≥1.2 s 不回头越过中点），
+            # 否则是打杆冲一下又回来，量出来的「超调」是几百 % 的假数（PX4 50 Hz 日志常见）
+            hold_n = max(int(1.2 * fs), 8)
+            s0 = i1 + max(1, int(0.1 * fs))        # 跳起沿后留 0.1 s，再要求停在新区间
+            win_des = des[s0:s0 + hold_n]
+            if len(win_des) < hold_n:
+                out['rejected'] += 1
+                continue
+            mid = pre_m + 0.5 * amp
+            if not np.all((win_des - mid) * np.sign(amp) > 0):
+                out['rejected'] += 1
+                continue
             # 饱和：这段时间电机是否贴上限
             sat = False
             if rc_sat_times is not None:
@@ -787,8 +802,8 @@ def step_response(log, rate, rc_sat_times=None, min_amp=20.0, std_pre=6.0, std_p
             rise = None
             if len(i10) and len(i90) and i90[0] >= i10[0]:
                 rise = float(tl[i90[0]] - tl[i10[0]])
-                if rise < 0.2:
-                    rise = None          # 采样率不够，测不准
+                if rise < max(0.06, 2.0 / fs):      # 采样率不够，测不准（AP 10 Hz → 0.2 s；PX4 50 Hz → 0.06 s）
+                    rise = None
             over = float(max(0.0, (norm.max() - 1.0) * 100))
             dev = np.where(np.abs(norm - 1.0) > 0.05)[0]
             settle = float(tl[dev[-1]]) if len(dev) else 0.0
@@ -944,13 +959,26 @@ def findings_common(log, meta_, vib, att, th, rate=None, delay=None):
               f'{th["vibe_px4_warn"]:g}（橙）/ {th["vibe_fail"]:g}（红）m/s²' if px4 else
               f'Z 轴 p95 {z["p95"][2]:.1f} m/s²、峰值 {z["mx"][2]:.0f} m/s²、'
               f'加速度计削顶 {z["clip_sum"]} 次')
+        # 振动动作：按“陀螺陷波是否已开”分支；accel_vibration_metric 是加速度侧指标，陀螺陷波降不了它
+        act_px4 = ('先看陀螺频谱有没有桨频峰、把陷波开起来（见参数体检的 IMU_GYRO_DNF_EN 行），'
+                   '再查桨动平衡/电机轴承/机架螺丝与减震垫；振动没压下来之前，'
+                   '任何 P/D 调整都只是在噪声上做文章')
+        if px4:
+            _parm = getattr(log, 'parm', {}) or {}
+            _dnf = int(_parm.get('IMU_GYRO_DNF_EN', 0) or 0)
+            _nf0 = float(_parm.get('IMU_GYRO_NF0_FRQ', 0) or 0)
+            if _dnf > 0 or _nf0 > 0:
+                _on = '、'.join(x for x in [
+                    (f'IMU_GYRO_DNF_EN={_dnf}' if _dnf > 0 else ''),
+                    (f'IMU_GYRO_NF0_FRQ={_nf0:g} Hz' if _nf0 > 0 else '')] if x)
+                act_px4 = (f'陀螺陷波已开（{_on}），但 accel_vibration_metric 是加速度计侧的指标，'
+                           f'陀螺陷波降不了它：接下来靠桨动平衡/电机轴承/机架螺丝与减震垫压机械振动；'
+                           f'振动没压下来之前，任何 P/D 调整都只是在噪声上做文章')
         out.append(dict(level=lvl, title='振动指标偏高（红区），先别动 PID' if px4 else '振动超标，先别动 PID',
                         evidence=ev,
-                        action=('先看陀螺频谱有没有桨频峰、把陷波开起来（见参数体检的 IMU_GYRO_DNF_EN 行），'
-                                '再查桨动平衡/电机轴承/机架螺丝与减震垫；振动没压下来之前，'
-                                '任何 P/D 调整都只是在噪声上做文章') if px4 else
-                               '桨动平衡、电机轴承、机架螺丝与减震垫逐项排查；振动没压下来之前，'
-                               '任何 P/D 调整都只是在噪声上做文章'))
+                        action=(act_px4 if px4 else
+                                '桨动平衡、电机轴承、机架螺丝与减震垫逐项排查；振动没压下来之前，'
+                                '任何 P/D 调整都只是在噪声上做文章')))
     if vib and len(vib_worst(vib)['clip']):
         w = vib_worst(vib)
         frac = float(np.mean(w['clip'] > 0))
@@ -1107,12 +1135,27 @@ def collect(log, trim_end=5.0, window=10.0, thresh=None, prev=None):
     reg = imu_regularity(log, 0)
     if reg:
         if reg['drop']:
+            parts = []
+            if reg['p95_ms'] > 1.5 * reg['p50_ms']:
+                parts.append(f'相邻间隔 p95 {reg["p95_ms"]} ms 是中位 {reg["p50_ms"]} ms 的 '
+                             f'{reg["p95_ms"] / max(reg["p50_ms"], 1e-6):.1f} 倍、'
+                             f'{100 * reg.get("slow_frac", 0):.0f}% 的间隔 >{1.5 * reg["p50_ms"]:.1f} ms'
+                             f'（记录在快慢两档间跳）')
+            if reg['seg_min_hz'] < 0.8 * reg['seg_max_hz']:
+                parts.append(f'按 60 s 分段最高 {reg["seg_max_hz"]:.0f} Hz、最低 {reg["seg_min_hz"]:.0f} Hz'
+                             f'（{reg["seg_min_at"]:.0f} s 起），分段均值掉速 '
+                             f'{100 * (1 - reg["seg_min_hz"] / max(reg["seg_max_hz"], 1)):.0f}%')
+            else:
+                parts.append(f'按 60 s 分段 {reg["seg_min_hz"]:.0f}–{reg["seg_max_hz"]:.0f} Hz'
+                             f'（段均值看不出掉速，但间隔 p95 已超中位 1.5 倍）')
             checks.append(dict(name='采样间隔规整度', level='warn',
-                               detail=f'相邻间隔 p95 {reg["p95_ms"]} ms（中位 {reg["p50_ms"]} ms，最大 '
-                                      f'{reg["max_ms"]} ms）；按 60 s 分段：最高 {reg["seg_max_hz"]:.0f} Hz、'
-                                      f'最低 {reg["seg_min_hz"]:.0f} Hz（{reg["seg_min_at"]:.0f} s 起），'
-                                      f'掉速 {100 * (1 - reg["seg_min_hz"] / max(reg["seg_max_hz"], 1)):.0f}% ——'
+                               detail='；'.join(parts) + f'；最大间隔 {reg["max_ms"]} ms —— '
                                       f'平均采样率看不出来，这一段的频谱/延迟可信度要打折'))
+            for _c in checks:                       # 平均记录率那条别再说“正常”
+                if _c.get('name') == 'IMU 记录率' and _c.get('level') == 'ok':
+                    _c['level'] = 'warn'
+                    _c['detail'] = (f'{_c["detail"]} 是全程平均；相邻间隔在快慢两档间跳'
+                                    f'（见下条「采样间隔规整度」），实际写盘速率比平均值低')
         else:
             checks.append(dict(name='采样间隔规整度', level='ok',
                                detail=f'p95 间隔 {reg["p95_ms"]} ms，分段 {reg["seg_min_hz"]:.0f}–'

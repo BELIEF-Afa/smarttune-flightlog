@@ -729,19 +729,38 @@ def findings(log, meta_, vib, mot, bat, att, audit_, th, rate=None, delay=None, 
                         evidence=f'水平松杆→开始减速的延迟中位 {jm["brake_onset"]:.2f} s（{jm["n_h"]} 次有效，判据 ≤0.4 s）；'
                                  f'回杆推力斜率仅 {jm["slew_med"]:.2f} /s，MPC_JERK_MAX={p.get("MPC_JERK_MAX", float("nan")):.0f}',
                         action='按建议表把 MPC_JERK_MAX 提一档（单步最多一倍），升完看回杆推力斜率不超过 2 /s'))
-    # 陀螺陷波：在机 FFT 看到谐振峰，但陷波关着
+    # 陀螺陷波：在机 FFT 看到谐振峰；按“陷波开没开”给不同结论
     gfft = log.ds.get('gyro_fft')
-    if gfft and gfft.get('hz') and int(p.get('IMU_GYRO_DNF_EN', 0) or 0) == 0 \
-            and not p.get('IMU_GYRO_NF0_FRQ', 0):
-        out.append(dict(level='warn', title='陀螺有谐振峰但陷波没开（在机 FFT 实测）',
-                        evidence=f'sensor_gyro_fft 主峰 {gfft["hz"]:.0f} Hz（各轴 {gfft["axis_hz"]}）、'
-                                 f'SNR {gfft["snr_db"]:.0f} dB，{gfft["n"]} 个采样；'
-                                 f'IMU_GYRO_FFT_EN={int(p.get("IMU_GYRO_FFT_EN", 0) or 0)}（在算峰）但 '
-                                 f'IMU_GYRO_DNF_EN={int(p.get("IMU_GYRO_DNF_EN", 0) or 0)}、'
-                                 f'IMU_GYRO_NF0_FRQ={p.get("IMU_GYRO_NF0_FRQ", 0):g} —— 峰没被压',
-                        action=f'把陀螺动态陷波打开：IMU_GYRO_DNF_EN 0→2（bit1=用在机 FFT 找峰）；'
-                               f'或静态陷波 IMU_GYRO_NF0_FRQ={gfft["hz"]:.0f}、IMU_GYRO_NF0_BW=25；'
-                               f'改完复飞看 accel_vibration_metric 与陀螺频谱峰还剩多少'))
+    if gfft and gfft.get('hz'):
+        hz0 = gfft['hz']
+        _dnf = int(p.get('IMU_GYRO_DNF_EN', 0) or 0)
+        _nf0 = float(p.get('IMU_GYRO_NF0_FRQ', 0) or 0)
+        _nbw = float(p.get('IMU_GYRO_NF0_BW', 20) or 20)
+        verify = (f'验证方式：SDLOG_PROFILE 加高率位复飞一小段，看高率记录的 vehicle_angular_velocity '
+                  f'在 {hz0:.0f} Hz 处是否被压下去；accel_vibration_metric 是加速度侧指标、'
+                  f'在机 FFT 峰是原始陀螺算的，两者都不随陀螺陷波变化，别拿它们验收')
+        ev_fft = (f'sensor_gyro_fft 主峰 {hz0:.0f} Hz（各轴 {gfft["axis_hz"]}）、'
+                  f'SNR {gfft["snr_db"]:.0f} dB，{gfft["n"]} 个采样')
+        if _dnf == 0 and not _nf0:
+            out.append(dict(level='warn', title='陀螺有谐振峰但陷波没开（在机 FFT 实测）',
+                            evidence=ev_fft + f'；IMU_GYRO_FFT_EN={int(p.get("IMU_GYRO_FFT_EN", 0) or 0)}（在算峰）但 '
+                                              f'IMU_GYRO_DNF_EN={_dnf}、IMU_GYRO_NF0_FRQ={_nf0:g} —— 峰没被压',
+                            action=f'把陀螺动态陷波打开：IMU_GYRO_DNF_EN 0→2（bit1=用在机 FFT 找峰）；'
+                                   f'或静态陷波 IMU_GYRO_NF0_FRQ={hz0:.0f}、IMU_GYRO_NF0_BW=25；' + verify))
+        else:
+            on = '、'.join(x for x in [
+                (f'IMU_GYRO_DNF_EN={_dnf}' if _dnf > 0 else ''),
+                (f'IMU_GYRO_NF0_FRQ={_nf0:g} Hz（BW {_nbw:g} Hz）' if _nf0 > 0 else '')] if x)
+            aligned = (_dnf > 0) or (abs(_nf0 - hz0) <= max(_nbw * 0.75, 5.0))
+            if aligned:
+                out.append(dict(level='info', title='陀螺陷波已开，与在机 FFT 主峰对照',
+                                evidence=ev_fft + f'；当前已启用：{on}',
+                                action='陀螺陷波已开，不用再动。' + verify))
+            else:
+                out.append(dict(level='warn', title='陀螺陷波已开，但中心频率偏离在机 FFT 主峰',
+                                evidence=ev_fft + f'；当前已启用：{on}，与主峰差 {abs(_nf0 - hz0):.0f} Hz',
+                                action=f'把 IMU_GYRO_NF0_FRQ 调到 {hz0:.0f} Hz 附近（或改用 IMU_GYRO_DNF_EN=2 自动跟踪）；'
+                                       + verify))
     hov = p.get('MPC_THR_HOVER')
     if mot and hov and mot.get('hover_throttle'):
         real = mot['hover_throttle']
@@ -765,8 +784,18 @@ def findings(log, meta_, vib, mot, bat, att, audit_, th, rate=None, delay=None, 
             elif hv.get('att_roll_rms') is not None and max(hv.get('att_roll_rms') or 0, hv.get('att_pitch_rms') or 0) > 2.0:
                 act = '姿态跟踪也超 2°：先看速率环增益（见建议表）和延迟，别动位置环'
             else:
-                act = ('看建议表里速率环 P/D 的候选值（辨识+模型设计给出），按单步走；'
-                       '若表里写「暂不改」是两段窗口辨识对不上，先按「下一步采集清单」重飞一段再分析')
+                _gate = []
+                try:
+                    _s, _gi = gain_check(log, th, vib, rate, delay)
+                    _gate = list(_gi.get('gate_fail') or [])
+                except Exception:                       # noqa: BLE001
+                    _gate = []
+                if _gate:
+                    act = ('速率环增益辨识被硬门槛拦住（' + '；'.join(_gate) + '），本趟不给 P/D 候选值；'
+                           '先按“发现与结论”里的振动/陷波项处理，复飞后再看这一条')
+                else:
+                    act = ('看建议表里速率环 P/D 的候选值（辨识+模型设计给出），按单步走；'
+                           '若表里写「暂不改」是两段窗口辨识对不上，先按「下一步采集清单」重飞一段再分析')
             out.append(dict(level='warn', title='静悬段速率环跟踪偏大',
                             evidence=f'静悬 {hv["seconds"]} s（摇杆回中、姿态 <10°）：速率环 RMS 横滚 {rr:.1f} / '
                                      f'俯仰 {rp:.1f} deg/s（判据 <5）',

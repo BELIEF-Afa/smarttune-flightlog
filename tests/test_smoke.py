@@ -157,6 +157,31 @@ class TestUnit(unittest.TestCase):
         self.assertLess(g['overshoot'], 5)
         self.assertIsNotNone(g['rise'])
 
+    def test_step_pulse_rejected(self):
+        """50 Hz 下一段 0.2 s 宽的指令脉冲（打杆冲一下就回）不是阶跃，不能量出 700% 超调。
+
+        log_39 里 pitch 25.9 s 就是这么一段：PDes 从 -8 冲到 +105、0.3 s 又打回 -81，
+        旧判据把 post 段的中位当成「阶跃后的稳态」，算出 711.7% 超调。
+        """
+        import numpy as np
+        from smarttune import analyze as A
+        fs = 50.0
+        t = np.arange(0, 12, 1 / fs)
+        des = np.zeros_like(t)
+        des[(t >= 5.0) & (t < 5.35)] = 100.0          # 脉冲：0.35 s 就回收
+        act = des * (1 - np.exp(-(t - 5.0).clip(0) / 0.1)) + 8.0 * (des > 0)
+        rate = dict(t=t, fs=fs, rdes=np.zeros_like(t), r=np.zeros_like(t), pdes=des, p=act)
+        out = A.step_response(None, rate)
+        self.assertEqual(len(out['segments']), 0)
+        # 真正的阶跃（保持 3 s）仍然要认出来，且上升时间按 50 Hz 分辨率能给出
+        des2 = np.where(t >= 5.0, 40.0, 0.0)
+        act2 = np.where(t >= 5.0, 40.0 * (1 - np.exp(-(t - 5.0) / 0.15)), 0.0)
+        rate2 = dict(t=t, fs=fs, rdes=des2, r=act2, pdes=np.zeros_like(t), p=np.zeros_like(t))
+        out2 = A.step_response(None, rate2)
+        self.assertEqual(len(out2['segments']), 1)
+        self.assertIsNotNone(out2['segments'][0]['rise'])
+        self.assertLess(out2['segments'][0]['overshoot'], 5)
+
     def test_delay_estimate(self):
         import numpy as np
         from smarttune import analyze as A

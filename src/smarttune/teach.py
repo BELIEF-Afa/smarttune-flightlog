@@ -751,10 +751,12 @@ def p_vibration(c):
                      '只有这条能看到桨频峰。峰值频率就是陷波该对准的频率（IMU_GYRO_DNF_EN 或用静态 NF0_FRQ）。',
                      'warn' if zone != '绿区' else 'info'))
     if reg.get('drop'):
-        rows.append((f'采样间隔：p95 {reg["p95_ms"]} ms、最大 {reg["max_ms"]} ms；按 60 s 分段 '
-                     f'{reg["seg_max_hz"]:.0f}→{reg["seg_min_hz"]:.0f} Hz（{reg["seg_min_at"]:.0f} s 起）',
-                     '记录间隔中途变长 = SD 卡写不过来。全程「平均采样率」会被前面正常那段拉高、看不出掉速；'
-                     '这一段的频谱和延迟可信度要打折。', 'warn'))
+        _slow = (f'、{100 * reg.get("slow_frac", 0):.0f}% 的间隔 >{1.5 * reg["p50_ms"]:.1f} ms'
+                 if reg.get('p95_ms', 0) > 1.5 * reg['p50_ms'] else '')
+        rows.append((f'采样间隔：中位 {reg["p50_ms"]} ms、p95 {reg["p95_ms"]} ms{_slow}、最大 {reg["max_ms"]} ms；'
+                     f'按 60 s 分段 {reg["seg_max_hz"]:.0f}→{reg["seg_min_hz"]:.0f} Hz（{reg["seg_min_at"]:.0f} s 起）',
+                     '记录间隔跳变 = SD 卡写不过来。快慢两档交替时，全程平均采样率和 60 s 分段均值都看不出掉速，'
+                     '要看中位与 p95 差多少；这一段的频谱和延迟可信度要打折。', 'warn'))
     return dict(what='PX4 自己算的振动指标 <code>vehicle_imu_status.accel_vibration_metric</code>（m/s²）：'
                      '加速度计采样里高频分量的幅值。三颗 IMU 各一条。',
                 how=f'越低越好；Flight Review 的线是绿 &lt;{lo:g}、橙 {lo:g}–{hi:g}、红 &gt;{hi:g} m/s²（本机取的是官方那两条线）。'

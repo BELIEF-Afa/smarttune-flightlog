@@ -5,7 +5,8 @@
 启动：
     smarttune-web [--log-dir DIR] [--report-dir DIR] [--port 8770] [--host 127.0.0.1]
 
-默认读取 ~/SmartTune/logs 里的 .bin 日志，报告写到 ~/SmartTune/reports。
+默认读取 ~/SmartTune/logs 里的 .bin / .ulg 日志（另会顺带列出 ~/文档/LOG/PX4固件 里的 .ulg），
+报告写到 ~/SmartTune/reports。
 """
 import argparse
 import json
@@ -24,6 +25,9 @@ CHART_ORDER = ["振动", "速率环跟随", "阶跃响应", "低频振荡"]
 
 LOG_DIR = os.path.join(os.path.expanduser("~"), "SmartTune", "logs")
 REPORT_DIR = os.path.join(os.path.expanduser("~"), "SmartTune", "reports")
+# PX4 日志的常见落脚点：只读列出，方便直接点开 .ulg，不必先拷进 logs
+PX4_DIR = os.path.join(os.path.expanduser("~"), "文档", "LOG", "PX4固件")
+EXTS = (".bin", ".ulg")
 
 
 def _jsonable(o):
@@ -46,17 +50,32 @@ def _jsonable(o):
 
 def list_logs():
     out = []
-    if os.path.isdir(LOG_DIR):
-        for fn in sorted(os.listdir(LOG_DIR)):
-            if fn.lower().endswith(".bin"):
-                p = os.path.join(LOG_DIR, fn)
-                try:
-                    st = os.stat(p)
-                    if st.st_size > 0:
-                        out.append({"name": fn, "size": st.st_size, "mtime": st.st_mtime})
-                except OSError:
-                    pass
+    seen = set()
+    for d in (LOG_DIR, PX4_DIR):
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            if not fn.lower().endswith(EXTS) or fn in seen:
+                continue
+            p = os.path.join(d, fn)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if st.st_size > 0:
+                seen.add(fn)
+                out.append({"name": fn, "size": st.st_size, "mtime": st.st_mtime,
+                            "px4": fn.lower().endswith(".ulg")})
     return out
+
+
+def resolve_log(name):
+    """按文件名在 logs 与 PX4 目录里找日志。"""
+    for d in (LOG_DIR, PX4_DIR):
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return p
+    return None
 
 
 def extract_charts(html):
@@ -130,8 +149,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return self._send(400, {"error": "bad json"})
             name = os.path.basename(body.get("log", ""))
-            log_path = os.path.join(LOG_DIR, name)
-            if not (name and os.path.isfile(log_path)):
+            log_path = resolve_log(name) if name else None
+            if not log_path:
                 return self._send(400, {"error": "日志不存在"})
             aircraft = (body.get("aircraft") or "").strip() or None
             try:
@@ -151,11 +170,33 @@ class Handler(BaseHTTPRequestHandler):
                 "report": html_name,
                 "param": res["param"],
             })
+        if path == "/api/teach":
+            try:
+                body = json.loads(raw or b"{}")
+            except Exception:
+                return self._send(400, {"error": "bad json"})
+            name = os.path.basename(body.get("log", ""))
+            log_path = resolve_log(name) if name else None
+            if not log_path:
+                return self._send(400, {"error": "日志不存在"})
+            try:
+                from .. import analyze, teach
+                log = analyze.open_log(log_path)
+                s = analyze.collect(log)["summary"]
+                html = teach.render(s, log)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                return self._send(500, {"error": f"{type(e).__name__}: {e}"})
+            out_name = "teach_" + os.path.splitext(name)[0] + ".html"
+            with open(os.path.join(REPORT_DIR, out_name), "w", encoding="utf-8") as f:
+                f.write(html)
+            return self._send(200, {"report": out_name})
         if path == "/api/upload":
             q = parse_qs(u.query)
             name = os.path.basename(q.get("name", [""])[0])
-            if not name.lower().endswith(".bin"):
-                return self._send(400, {"error": "只接受 .bin 日志"})
+            if not name.lower().endswith(EXTS):
+                return self._send(400, {"error": "只接受 .bin / .ulg 日志"})
             if not raw:
                 return self._send(400, {"error": "空文件"})
             os.makedirs(LOG_DIR, exist_ok=True)

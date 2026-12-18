@@ -10,6 +10,14 @@ import time
 KEEP = 30
 FIELDS = ['ATC_RAT_RLL_D', 'ATC_RAT_PIT_D', 'ATC_RAT_RLL_P', 'ATC_RAT_PIT_P',
           'ATC_RAT_RLL_I', 'ATC_RAT_PIT_I', 'MOT_THST_HOVER', 'INS_HNTCH_ENABLE']
+# PX4 日志比对用的字段（同样是参数改动的指纹；改哪一项、指标怎么变都靠它）
+FIELDS_PX4 = ['MC_ROLLRATE_P', 'MC_ROLLRATE_D', 'MC_PITCHRATE_P', 'MC_PITCHRATE_D',
+              'MC_YAWRATE_P', 'MC_ROLL_P', 'MC_PITCH_P', 'MC_REF_FF',
+              'MPC_THR_HOVER', 'MPC_JERK_MAX', 'MPC_ACC_HOR', 'MPC_MAN_TILT_MAX']
+
+
+def fields_for(summary):
+    return FIELDS_PX4 if summary.get('flavor') == 'px4' else FIELDS
 
 
 PKG_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # 项目根 smarttune/
@@ -102,6 +110,8 @@ def _msgs(log):
 def hardware_id(log):
     """飞控型号 + 硬件序列号。同型号的两架飞机靠序列号区分。"""
     from . import analyze as _a
+    if getattr(log, 'is_px4', False):
+        return log.board, log.frame_text()
     txt = _msgs(log)
     frame = next((t for t in txt if t.startswith('Frame:')), '')
     seq = ''
@@ -129,12 +139,6 @@ def fingerprint_from_log(log):
     return hashlib.sha1(f'{board}|{frame}'.encode('utf-8')).hexdigest()[:12]
 
 
-def fingerprint(log, summary):
-    m = summary.get('meta', {})
-    key = f'{m.get("board")}|{m.get("frame")}'
-    return hashlib.sha1(key.encode('utf-8')).hexdigest()[:12]
-
-
 def file_sha(path):
     h = hashlib.sha1()
     with open(path, 'rb') as f:
@@ -158,7 +162,7 @@ def record(log, summary):
         file=summary['meta']['file'],
         sha=file_sha(log.path),
         duration=summary['meta'].get('duration'),
-        params={k: p.get(k) for k in FIELDS if k in p},
+        params={k: p.get(k) for k in fields_for(summary) if k in p},
         metrics=dict(vibe_p95=None if not v else v['p95'][2],
                      vibe_clip=None if not v else v['clip'],
                      rate_roll_rms=None if not r else r.get('roll_rms'),
@@ -167,7 +171,7 @@ def record(log, summary):
         suggestions=[dict(param=g['param'], suggested=g['suggested'])
                      for g in summary.get('suggestions', [])
                      if not isinstance(g['suggested'], str)],
-        param_hash=param_hash({k: p.get(k) for k in FIELDS if k in p}),
+        param_hash=param_hash({k: p.get(k) for k in fields_for(summary) if k in p}),
     )
 
 
@@ -176,10 +180,6 @@ def key_for(log, aircraft=None):
     if aircraft:
         return 'id:' + aircraft.strip()
     return fingerprint_from_log(log)
-
-
-def aircraft_ids(data):
-    return [k[3:] for k in data.get('airframes', {}) if k.startswith('id:')]
 
 
 def get_airframe(data, fp, log=None, name=None):
@@ -245,8 +245,15 @@ def compare(prev, cur):
         if not isinstance(g.get('suggested'), str):
             prev_sug[g['param']] = g['suggested']
 
-    for k in FIELDS:
-        a, b = prev.get('params', {}).get(k), cur.get('params', {}).get(k)
+    fl = cur.get('params', {})
+    prev_params = prev.get('params', {})
+    fl_fields = [k for k in fl.keys()] or FIELDS
+    if not fl_fields:
+        fl_fields = FIELDS
+    for k in fl_fields:
+        if not fl:
+            break
+        a, b = prev_params.get(k), fl.get(k)
         if not (isinstance(a, (int, float)) and isinstance(b, (int, float))) or abs(a - b) <= 1e-6:
             continue
         pct = 100 * (b - a) / a if a else None

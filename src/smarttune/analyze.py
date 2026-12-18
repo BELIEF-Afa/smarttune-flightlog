@@ -9,6 +9,14 @@ from . import config
 from . import dflog
 
 
+def open_log(path):
+    """按扩展名选解析器：.ulg 走 PX4 适配层，其余按 ArduPilot DataFlash .bin。"""
+    if str(path).lower().endswith('.ulg'):
+        from . import px4log
+        return px4log.Log(path)
+    return Log(path)
+
+
 class Log:
     def __init__(self, path):
         msgs, fmts = dflog.read(path)
@@ -213,13 +221,16 @@ def delay_analysis(log, rate, th=None):
         # 指令通路上的 FLTT 滤波相位可以精确算出来；FLTD 在环路里，不能简单叠加
         ax = 'RLL' if axis == 'roll' else 'PIT'
         fc = log.parm.get(f'ATC_RAT_{ax}_FLTT')
+        if getattr(log, 'is_px4', False):
+            fc = None          # PX4 指令通路没有 FLTT 这一级，延迟全算“其余”
         fltt_deg = float(np.degrees(np.arctan(fref / fc))) if fc and fc > 0 else 0.0
+        fc_out = fc if fc else 0.0
         fltt_ms = fltt_deg / 360.0 / fref * 1000.0     # 把滤波的角度换成等效毫秒
         out[axis] = dict(
             delay_ms=round(tau_ms, 1),
             lag_2hz=round(phase_ref, 1),
             coherence=round(coh_ref, 2),
-            fltt_hz=fc,
+            fltt_hz=fc_out,
             fltt_deg=round(fltt_deg, 1),
             fltt_ms=round(fltt_ms, 1),
             residual_ms=round(tau_ms - fltt_ms, 1),
@@ -522,12 +533,17 @@ def param_file_lines(log, sugg, note=''):
 
 def events(log):
     out = []
+    is_px4 = getattr(log, 'is_px4', False)
+    notes = MSG_NOTES
+    if is_px4:
+        from . import px4log
+        notes = MSG_NOTES + px4log.MSG_NOTES_PX4
     for row in log.by.get('MSG', []):
         s = row[1]
         s = s.decode('ascii', 'ignore').strip() if isinstance(s, bytes) else str(s)
         s = s.rstrip('\x00').strip()
         if s:
-            note = next((n for k, n in MSG_NOTES if k in s), '')
+            note = next((n for k, n in notes if k in s), '')
             out.append(dict(t=round(log.t(row[0]), 1), kind='MSG', text=s, note=note))
     for row in log.by.get('ERR', []):
         name = config.ERR_NAMES.get(int(row[1]), row[1])
@@ -535,11 +551,13 @@ def events(log):
                         text=f'{name} 错误码 {int(row[2])}',
                         note=ERR_NOTES.get(name, '飞控内部错误记录')))
     prev = None
+    names = getattr(log, 'mode_names', MODE_NAMES)
     for row in log.by.get('MODE', []):
         if row[1] != prev:
             num = int(row[1])
+            label = names.get(num, num)
             out.append(dict(t=round(log.t(row[0]), 1), kind='MODE',
-                            text=f'模式切换 → {MODE_NAMES.get(num, num)}',
+                            text=('模式切换 → ' if not is_px4 else '模式 → ') + f'{label}',
                             note=''))
             prev = row[1]
     return out
@@ -578,6 +596,9 @@ def motor_output(log, th=None):
                     hover_pwm=None, hover_throttle=None, hover_samples=0, note=note)
     arr = np.array([[r[i] for i in range(1, n + 1)] for r in rows], dtype=float)
     mx = arr.max(axis=1)
+    # 悬停推力口径：ArduPilot 按“最大那一路的 PWM”反推；PX4 的 control 是每路归一化推力，
+    # 总推力对应四路均值（每路分别被混控偏置拉高拉低），用最大会偏高（log_29: max 0.655 vs 均值 0.605）
+    hser = arr.mean(axis=1) if getattr(log, 'is_px4', False) else mx
     armed = mx > 1150
     pwm_med = float(np.median(mx[armed])) if armed.any() else 0.0
     # 悬停油门：优先取"悬停油门区间"的样本；样本不够才退回全部已武装段
@@ -588,11 +609,16 @@ def motor_output(log, th=None):
     else:
         hover_lo = config.THRESH['motor_hover_lo']
         hover_hi = config.THRESH['motor_hover_hi']
-    band = mx[(mx > hover_lo) & (mx < hover_hi)]
-    use = band if len(band) >= 30 else mx[armed]
+    band = hser[(hser > hover_lo) & (hser < hover_hi)]
+    use = band if len(band) >= 30 else hser[armed]
     pwm_h = float(np.median(use)) if len(use) else pwm_med
-    smin = float(log.parm.get('MOT_SPIN_MIN', 0.15))
-    smax = float(log.parm.get('MOT_SPIN_MAX', 0.95))
+    if getattr(log, 'is_px4', False):
+        # PX4 的 actuator_motors.control 本身就是 0–1 归一化推力（没有 SPIN_MIN 缩放），
+        # 适配层把伪 PWM 定义成 1000+1000*control，所以直接减 1 就是推力
+        smin, smax = 0.0, 1.0
+    else:
+        smin = float(log.parm.get('MOT_SPIN_MIN', 0.15))
+        smax = float(log.parm.get('MOT_SPIN_MAX', 0.95))
     span = max(1e-3, smax - smin)
     # ArduPilot 的油门 0-1 是经 MOT_SPIN_MIN..MAX 映射到 PWM 的，不能直接拿 1000-2000 当 0-1
     thr = ((pwm_h / 1000.0 - 1.0) - smin) / span
@@ -784,7 +810,9 @@ def _clean_msgs(log, n=40):
 
 
 def board_name(log):
-    """飞控板名。ArduPilot 打印顺序：ArduCopter → ChibiOS → 板名+序列号。"""
+    """飞控板名。ArduPilot 打印顺序：ArduCopter → ChibiOS → 板名+序列号；PX4 取 header 的 ver_hw。"""
+    if getattr(log, 'is_px4', False):
+        return getattr(log, 'board', 'PX4 飞控')
     txt = _clean_msgs(log)
     for t in txt:
         if t.startswith(('ArduCopter', 'ChibiOS', 'Param space', 'RC Protocol', 'RCOut',
@@ -819,6 +847,12 @@ def frame_motors(log):
 
 
 def meta(log, ev, imu_hz):
+    if getattr(log, 'is_px4', False):
+        return dict(file=os.path.basename(log.path), firmware=log.firmware, board=log.board,
+                    frame=log.frame_text(), duration=round(log.duration, 1),
+                    boot_offset=round(log.t0 / 1e6, 1), imu_hz=round(imu_hz, 1),
+                    records=getattr(log, '_nrec', len(log.raw)), message_types=len(log.by),
+                    time_resets=0, flavor='px4')
     txt = [e['text'] for e in ev if e['kind'] == 'MSG' and e['t'] < 5]
     fw = next((t for t in txt if t.startswith('ArduCopter')), '未知')
     board = board_name(log)
@@ -830,32 +864,76 @@ def meta(log, ev, imu_hz):
                 time_resets=getattr(log, 'time_resets', 0))
 
 
-def findings(log, meta_, vib, mot, bat, att, audit, th, rate=None, delay=None, defs=None):
-    p = log.parm
+def findings_common(log, meta_, vib, att, th, rate=None, delay=None):
+    """AP / PX4 共用的结论（振动、削顶、采样率、延迟、跟随、姿态）；措辞按 flavor 分支。"""
+    px4 = bool(getattr(log, 'is_px4', False))
     out = []
     if vib and vib[0]['p95'][2] > th['vibe_warn']:
         z = vib[0]
         frac = float(np.mean(z['clip'] > 0)) if len(z['clip']) else 0.0
         lvl = 'fail' if (z['p95'][2] > th['vibe_fail'] or frac > 0.05) else 'warn'
-        out.append(dict(level=lvl, title='振动超标，先别动 PID',
-                        evidence=f'Z 轴 p95 {z["p95"][2]:.1f} m/s²、峰值 {z["mx"][2]:.0f} m/s²、'
-                                 f'加速度计削顶 {z["clip_sum"]} 次',
+        ev = (f'PX4 accel_vibration_metric p95 {z["p95"][2]:.1f} m/s²、峰值 {z["mx"][2]:.1f} m/s²、'
+              f'加速度计削顶 {z["clip_sum"]} 次' if px4 else
+              f'Z 轴 p95 {z["p95"][2]:.1f} m/s²、峰值 {z["mx"][2]:.0f} m/s²、'
+              f'加速度计削顶 {z["clip_sum"]} 次')
+        out.append(dict(level=lvl, title='振动指标偏高，先别动 PID' if px4 else '振动超标，先别动 PID',
+                        evidence=ev,
                         action='桨动平衡、电机轴承、机架螺丝与减震垫逐项排查；振动没压下来之前，'
                                '任何 P/D 调整都只是在噪声上做文章'))
     if vib and len(vib[0]['clip']):
         frac = float(np.mean(vib[0]['clip'] > 0))
         if frac > 0.05:
             out.append(dict(level='fail', title='加速度计持续削顶，这段数据不可用',
-                            evidence=f'{frac * 100:.0f}% 的采样点有削顶，最大单次 {vib[0]["clip_max"]} 次',
+                            evidence=(f'{100 * frac:.0f}% 的采样点有削顶' if px4 else
+                                      f'{frac * 100:.0f}% 的采样点有削顶，最大单次 {vib[0]["clip_max"]} 次'),
                             action='先确认这段时间是不是撞机或硬着陆；'
                                    '削顶期间算出来的振动、速率都没有参考价值'))
     if meta_['imu_hz'] < th['imu_min_hz']:
-        out.append(dict(level='warn', title='日志采样率不够，做不了频谱',
-                        evidence=f'IMU 记录率 {meta_["imu_hz"]:.0f} Hz（奈奎斯特 {meta_["imu_hz"] / 2:.1f} Hz），'
-                                 f'电机谐振在 60–150 Hz，采样不足',
-                        action='下次飞行前设 INS_LOG_BAT_MASK=1，复飞 60 s 悬停后再谈陷波；'
+        ev = (f'IMU 记录率 {meta_["imu_hz"]:.0f} Hz（奈奎斯特 {meta_["imu_hz"] / 2:.1f} Hz）' if px4 else
+              f'IMU 记录率 {meta_["imu_hz"]:.0f} Hz（奈奎斯特 {meta_["imu_hz"] / 2:.1f} Hz），'
+              f'电机谐振在 60–150 Hz，采样不足')
+        out.append(dict(level='warn', title='日志采样率不够，做不了频谱', evidence=ev,
+                        action=('PX4 要看高频振动可开 SDLOG_PROFILE 里的高率 IMU 位或 sensor_gyro_fft，'
+                                '复飞 60 s 悬停') if px4 else
+                               '下次飞行前设 INS_LOG_BAT_MASK=1，复飞 60 s 悬停后再谈陷波；'
                                '如果还想让 IMU 以更高频率落盘，查一下本机固件的 LOG_BITMASK 说明，'
                                '位数含义各版本可能不同'))
+    if rate and delay:
+        for ax, name in (('roll', '横滚'), ('pitch', '俯仰')):
+            d = delay.get(ax)
+            if d and d.get('usable') and d['delay_ms'] > 80:
+                out.append(dict(level='warn', title=f'{name}环路的等效延迟偏大',
+                                evidence=f'2 Hz 处实际比指令滞后 {d["lag_2hz"]}°，折合 {d["delay_ms"]} ms'
+                                         f'（相干度 {d["coherence"]}）',
+                                action=('延迟吃相位，P 很难加上去。查 IMU_GYRO_CUTOFF / 速率环 D 项低通 / '
+                                        '电调协议，再考虑动增益') if px4 else
+                                       '延迟吃相位，P 很难加上去。先看 FLTD/FLTT 是不是设得太低、'
+                                       '电调/电机响应是否偏慢，再考虑动增益'))
+    if rate:
+        for ax, name in (('roll', '横滚'), ('pitch', '俯仰')):
+            g = rate.get(f'{ax}_follow')
+            n = rate.get(f'{ax}_n') or 0
+            if g is not None and g < 0.35 and n >= 20:
+                out.append(dict(level='warn', title=f'{name}轴几乎不跟随指令',
+                                evidence=f'幅度超过 15 deg/s 的指令有 {n} 个采样点，实际只跟到 {g * 100:.0f}%',
+                                action=('先确认这一段是不是撞机或失控；如果是正常飞行段，查分配矩阵、'
+                                        '桨方向与电机') if px4 else
+                                       '先确认这一段是不是撞机或失控；如果是正常飞行段，查该轴的电机输出、'
+                                       '桨的方向和混控配置'))
+    if att and att['max_abs_roll'] > th['attitude_fail_deg']:
+        out.append(dict(level='fail', title='架次末段姿态失控',
+                        evidence=f'{att["t_at_max"]:.1f} s 处 Roll 达 {att["max_abs_roll"]:.0f}°'
+                                 + ('' if px4 else '，日志在此结束'),
+                        action=('和飞手/现场记录对照：是主动测试、撞地还是失控——它决定下面这些数字有没有意义'
+                                if px4 else
+                                '这一段要和飞手/现场记录对照：是主动测试、撞地还是失控，'
+                                '决定了 PID 建议有没有意义')))
+    return out
+
+
+def findings(log, meta_, vib, mot, bat, att, audit, th, rate=None, delay=None, defs=None):
+    p = log.parm
+    out = findings_common(log, meta_, vib, att, th, rate=rate, delay=delay)
     if p.get('INS_HNTCH_ENABLE', 0) == 0:
         out.append(dict(level='major', title='谐波陷波器是关的',
                         evidence='INS_HNTCH_ENABLE = 0，机架与桨的谐振直接从陀螺仪进到速率环',
@@ -866,28 +944,6 @@ def findings(log, meta_, vib, mot, bat, att, audit, th, rate=None, delay=None, d
                         evidence=f'RLL D/P = {d / pp:.3f}（默认量级约 0.027），D = {d:.4f}，是默认的 '
                                  f'{d / (defs or config.DEFAULTS).get("ATC_RAT_RLL_D", config.DEFAULTS["ATC_RAT_RLL_D"]):.1f} 倍',
                         action='振动没治之前，D 越大越糟；建议先把 D 降到 0.005–0.008 区间试飞，确认抖动变化再定'))
-    if rate and delay:
-        for ax, name in (('roll', '横滚'), ('pitch', '俯仰')):
-            d = delay.get(ax)
-            if d and d.get('usable') and d['delay_ms'] > 80:
-                out.append(dict(level='warn', title=f'{name}环路的等效延迟偏大',
-                                evidence=f'2 Hz 处实际比指令滞后 {d["lag_2hz"]}°，折合 {d["delay_ms"]} ms'
-                                         f'（相干度 {d["coherence"]}）',
-                                action='延迟吃相位，P 很难加上去。先看 FLTD/FLTT 是不是设得太低、'
-                                       '电调/电机响应是否偏慢，再考虑动增益'))
-    if rate:
-        for ax, name in (('roll', '横滚'), ('pitch', '俯仰')):
-            g = rate.get(f'{ax}_follow')
-            n = rate.get(f'{ax}_n') or 0
-            if g is not None and g < 0.35 and n >= 20:
-                out.append(dict(level='warn', title=f'{name}轴几乎不跟随指令',
-                                evidence=f'幅度超过 15 deg/s 的指令有 {n} 个采样点，实际只跟到 {g * 100:.0f}%',
-                                action='先确认这一段是不是撞机或失控；如果是正常飞行段，查该轴的电机输出、'
-                                       '桨的方向和混控配置'))
-    if att and att['max_abs_roll'] > th['attitude_fail_deg']:
-        out.append(dict(level='fail', title='架次末段姿态失控',
-                        evidence=f'{att["t_at_max"]:.1f} s 处 Roll 达 {att["max_abs_roll"]:.0f}°，日志在此结束',
-                        action='这一段要和飞手/现场记录对照：是主动测试、撞地还是失控，决定了 PID 建议有没有意义'))
     hov = p.get('MOT_THST_HOVER')
     if mot and hov and mot.get('hover_throttle'):
         real = mot['hover_throttle']
@@ -910,28 +966,37 @@ def collect(log, trim_end=5.0, window=10.0, thresh=None, prev=None):
     bat = battery(log)
     att = attitude_extremes(log)
     wins = vibration_windows(log, 0, window)
-    # 参数默认值/量程：优先用 ArduPilot 官方元数据，没有就用内置表
-    docs, pm_version = {}, ''
-    try:
-        from . import pmdocs
-        keys = sorted(set(list(config.DEFAULTS.keys()) + list(config.PARAM_TABLE)))
-        docs, pm_version = pmdocs.for_params(keys)
-    except Exception:                                        # noqa: BLE001
-        docs = {}
-    defs = dict(config.DEFAULTS)
-    ranges = {}
-    for k, v in (docs or {}).items():
-        if v.get('default') is not None:
-            defs[k] = v['default']
-        if v.get('rmin') is not None and v.get('rmax') is not None:
-            ranges[k] = v
-    audit = param_audit(log, th, defs)
+    is_px4 = bool(getattr(log, 'is_px4', False))
     ev = events(log)
     m = meta(log, ev, imu_hz)
     cov = parse_coverage(log)
     imu_c = imu_consistency(log, trim_end=trim_end)
-    ekf = ekf_health(log)
-    dterm = d_term_stats(log, trim_end=trim_end)
+    if is_px4:
+        from . import px4log
+        defs = dict(config.PX4_DEFAULTS)
+        docs, pm_version, ranges = {}, '', {}
+        audit = px4log.audit(log, th, defs)
+        ekf = px4log.ekf_health(log)
+        dterm = None
+    else:
+        # 参数默认值/量程：优先用 ArduPilot 官方元数据，没有就用内置表
+        docs, pm_version = {}, ''
+        try:
+            from . import pmdocs
+            keys = sorted(set(list(config.DEFAULTS.keys()) + list(config.PARAM_TABLE)))
+            docs, pm_version = pmdocs.for_params(keys)
+        except Exception:                                        # noqa: BLE001
+            docs = {}
+        defs = dict(config.DEFAULTS)
+        ranges = {}
+        for k, v in (docs or {}).items():
+            if v.get('default') is not None:
+                defs[k] = v['default']
+            if v.get('rmin') is not None and v.get('rmax') is not None:
+                ranges[k] = v
+        audit = param_audit(log, th, defs)
+        ekf = ekf_health(log)
+        dterm = d_term_stats(log, trim_end=trim_end)
     mbal = motor_balance(log)
     rc = log.by.get('RCOU', [])
     n_mot, _ = frame_motors(log)
@@ -948,10 +1013,15 @@ def collect(log, trim_end=5.0, window=10.0, thresh=None, prev=None):
         checks.append(dict(name=f'{c["pair"]} 一致性', level='ok' if c['ok'] else 'warn',
                            detail=f'陀螺差 RMS {c["rms"]} deg/s，最大 {c["max"]}'))
     delay = delay_analysis(log, rate, th)
-    finds = findings(log, m, vib, mot, bat, att, audit, th, rate=rate, delay=delay, defs=defs)
     steps = step_response(log, rate, rc_sat_times=sat_t)
-    sugg = build_suggestions(log, th, vib, mot, att, rate, prev=prev, defs=defs, ranges=ranges,
-                             pm_version=pm_version)
+    if is_px4:
+        finds = px4log.findings(log, m, vib, mot, bat, att, audit, th, rate=rate, delay=delay, defs=defs)
+        sugg = px4log.suggestions(log, th, vib, mot, att, rate, prev=prev, defs=defs,
+                                  ranges=ranges, pm_version=pm_version, delay=delay)
+    else:
+        finds = findings(log, m, vib, mot, bat, att, audit, th, rate=rate, delay=delay, defs=defs)
+        sugg = build_suggestions(log, th, vib, mot, att, rate, prev=prev, defs=defs, ranges=ranges,
+                                 pm_version=pm_version)
     # 兜底：任何建议值超出官方量程都要标出来，别让人填不进去
     for g in sugg:
         r = ranges.get(g['param'])
@@ -1015,12 +1085,17 @@ def collect(log, trim_end=5.0, window=10.0, thresh=None, prev=None):
             'roll_rms': round(rate['roll_rms'], 2), 'pitch_rms': round(rate['pitch_rms'], 2),
             'roll_gain': None if rate['roll_follow'] is None else round(rate['roll_follow'], 3),
             'pitch_gain': None if rate['pitch_follow'] is None else round(rate['pitch_follow'], 3),
-            'fs': round(rate['fs'], 2),
+            'fs': round(float(rate['fs']), 2),
         },
-        params={k: log.parm.get(k) for k in config.PARAM_TABLE if k in log.parm},
+        hover=(px4log.hover_metrics(log) if is_px4 else None),
+        gain_analysis=(getattr(log, '_gain_info', None) if is_px4 else None),
+        flavor='px4' if is_px4 else 'ap',
+        params={k: log.parm.get(k) for k in (config.PX4_PARAM_TABLE if is_px4 else config.PARAM_TABLE)
+                if k in log.parm},
         defaults=defs,
-        pmdocs=dict(version=pm_version, count=len(docs or {}),
-                    source=('官方元数据' if docs else '内置表'),
+        pmdocs=dict(version=(f'PX4 {log.ver}' if is_px4 and getattr(log, 'ver', '') else pm_version),
+                    count=len(docs or {}),
+                    source=('PX4 参数定义（~/px4）' if is_px4 else ('官方元数据' if docs else '内置表')),
                     defaults_source=('内置表' if docs else '内置表')),
         audit=audit,
         power=None if not bat else {k: round(v, 3) for k, v in bat.items()},

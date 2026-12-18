@@ -13,6 +13,102 @@ from smarttune import analyze, report, VERSION  # noqa: E402
 from smarttune.cli import main  # noqa: E402
 
 SAMPLE = os.environ.get('SMARTTUNE_LOG', '')
+SAMPLE_ULG = os.environ.get('SMARTTUNE_ULG', '')
+
+
+class TestPx4Unit(unittest.TestCase):
+    def test_euler_roundtrip(self):
+        from smarttune import px4log
+        # 绕 z 转 90° 的四元数 (w,x,y,z) = (cos45, 0, 0, sin45)
+        r, p, y = px4log._q2euler(np.array([2 ** -0.5]), np.array([0.0]),
+                                  np.array([0.0]), np.array([2 ** -0.5]))
+        self.assertAlmostEqual(float(r[0]), 0.0, places=6)
+        self.assertAlmostEqual(float(p[0]), 0.0, places=6)
+        self.assertAlmostEqual(float(y[0]), 90.0, places=4)
+
+    def test_version_decode(self):
+        from smarttune import px4log
+        self.assertEqual(px4log._decode_version((1 << 24) | (18 << 16) | 0xFF), 'v1.18.0')
+        self.assertEqual(px4log._decode_version(0), '')
+
+    def test_gain_design_feasible(self):
+        from smarttune import px4gain
+        # 典型 5 寸机辨识结果量级：K=300 rad/s²/unit、τ=32 ms
+        des = px4gain._design(300.0, 0.032, 1.0, 1.0 / (2 * 3.14159 * 20.0), 0.19, 0.0046)
+        self.assertGreaterEqual(des['pm'], px4gain.PM_MIN - 1.0)
+        self.assertLessEqual(des['smax'], px4gain.SMAX_MAX + 0.05)
+        self.assertLessEqual(des['over'], px4gain.OS_MAX + 0.2)
+        self.assertTrue(0.05 < des['P'] < 0.6)
+
+    def test_step_metrics_lag(self):
+        from smarttune import px4gain
+        # 无阻尼（D=0、I 很小）时一阶系统阶跃应无过冲、t90 在 0.1–0.4 s
+        st = px4gain._step_metrics(300.0, 0.032, 0.1, 0.001, 0.0, 0.008)
+        self.assertGreater(st['t90'], 0.05)
+        self.assertLess(st['t90'], 0.5)
+
+    def test_identify_recovers_plant(self):
+        from smarttune import px4gain
+        import numpy as _np
+        # 用已知模型闭环生成一段「日志」，再拟合回来
+        K_true, tau_true, P, Ig, D = 300.0, 0.032, 0.19, 0.19, 0.0046
+        n = int(4.0 / px4gain.DT_SIM)
+        sp = 0.6 * _np.sin(2 * _np.pi * 0.35 * _np.arange(n) * px4gain.DT_SIM)
+        w = px4gain._sim_closed_loop(sp, _np.zeros(n), None, P, Ig, D, K_true, tau_true, 0.0)
+        K, tau, rms, r2 = px4gain._fit_kt(sp, w, P, Ig, D, 0.0, 200.0, 0.02)
+        self.assertGreater(r2, 0.99)
+        self.assertLess(abs(K - K_true) / K_true, 0.15)
+        self.assertLess(abs(tau - tau_true) / tau_true, 0.25)
+
+
+class TestPx4Log(unittest.TestCase):
+    @unittest.skipUnless(SAMPLE_ULG and os.path.exists(SAMPLE_ULG), '没有 PX4 样例日志（SMARTTUNE_ULG）')
+    def test_ulg_summary(self):
+        from smarttune import analyze
+        log = analyze.open_log(SAMPLE_ULG)
+        self.assertTrue(getattr(log, 'is_px4', False))
+        s = analyze.collect(log, trim_end=5.0)['summary']
+        self.assertEqual(s['flavor'], 'px4')
+        self.assertTrue(s['meta']['firmware'].startswith('PX4'))
+        self.assertTrue(s['rate']['fs'] > 20)          # PX4 速率 50 Hz，不是 AP 的 10 Hz
+        self.assertIsNotNone(s['vibration'])
+        self.assertIsNotNone(s['motor'])
+        html = report.render({'summary': s, 'charts': analyze.collect(log)['charts'],
+                              'thresholds': analyze.config.THRESH})
+        self.assertIn('参数体检总览', html)
+        self.assertIn('参数体检 · 速率环', html)
+        # 新模块 paramcheck：逐参数判定
+        from smarttune import paramcheck
+        rows = paramcheck.build_rows(s)
+        by = {r['name']: r for r in rows}
+        self.assertEqual(by['MPC_JERK_MAX']['status'], 'adjust')
+        self.assertIn('MC_ROLLRATE_P', by)
+        self.assertIn('unjudged', {r['status'] for r in rows})
+        # log_29 是 JERK=60 那趟：应给出 MPC_JERK_MAX 60→30（回杆推力斜率 3.76 /s）
+        jk = s['suggestions'][0]
+        self.assertEqual(jk['param'], 'MPC_JERK_MAX')
+        self.assertEqual(jk['suggested'], 30)
+        self.assertEqual((s.get('gain_analysis') or {}).get('jerk', {}).get('verdict'), 'lower')
+        # 教学页（PX4 版）：面板顺序照 Flight Review、覆盖表、缺数据的面板不生成
+        from smarttune import teach
+        t = teach.render(s, log)
+        self.assertIn('Flight Review', t)
+        self.assertIn('4.0 覆盖表', t)
+        self.assertIn('Altitude Estimate', t)
+        self.assertIn('Vibration Metrics', t)
+        self.assertIn('6. 调参流程', t)
+        self.assertIn('7. 常见误判', t)
+        c = teach.Ctx(log, s)
+        pan = teach._build_panels(c)
+        self.assertTrue(any(p['body'] for p in pan))
+        self.assertTrue(all(p['body'] is None or p['miss'] is None for p in pan))
+        miss = [p['en'] for p in pan if not p['body']]
+        self.assertNotIn('Altitude Estimate', miss)
+        # 证据放大面板（本趟要改的参数 → 按事件切段）
+        self.assertIn('id="pzoom"', t)
+        self.assertIn('证据放大', t)
+        c2 = teach.Ctx(log, s)
+        self.assertTrue(teach.p_jerk_zoom(c2) is not None)
 
 
 class TestUnit(unittest.TestCase):

@@ -17,7 +17,7 @@ jobs:
           python-version: "3.12"
 
       - run: python -m pip install --upgrade pip
-      - run: pip install -e . numpy pymavlink
+      - run: pip install -e . numpy pymavlink pyulog
 
       - name: 语法检查
         run: python -m py_compile $(find src -name "*.py")

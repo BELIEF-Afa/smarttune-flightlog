@@ -91,27 +91,3 @@ def line_chart(series, w=900, h=300, xlim=None, ylim=None,
     legend = ''.join(
         f'<span class="lg"><i style="background:{s["color"]}"></i>{s["label"]}</span>' for s in series if s.get('label'))
     return ''.join(out) + (f'<div class="legend">{legend}</div>' if legend else '')
-
-
-def bar_chart(labels, values, w=900, h=240, color='#3949ab', ylabel='', title=''):
-    left, right, top, bottom = 58, 16, 34, 30
-    pw, ph = w - left - right, h - top - bottom
-    vmax = max(values) if values else 1
-    out = [f'<svg viewBox="0 0 {w} {h}" width="100%" style="max-width:{w}px" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,Segoe UI,Noto Sans CJK SC,sans-serif">']
-    out.append(f'<rect width="{w}" height="{h}" fill="#fff"/>')
-    if title:
-        out.append(f'<text x="{left-8}" y="{top-16}" font-size="13" font-weight="600" fill="#222">{title}</text>')
-    bw = pw / max(1, len(values))
-    for i, v in enumerate(values):
-        bh = (v / vmax) * ph if vmax else 0
-        out.append(f'<rect x="{left+i*bw+1:.1f}" y="{top+ph-bh:.1f}" width="{bw-2:.1f}" height="{bh:.1f}" fill="{color}"/>')
-    for i, lab in enumerate(labels):
-        out.append(f'<text x="{left+i*bw+bw/2:.1f}" y="{top+ph+15}" font-size="10" fill="#78909c" text-anchor="middle">{lab}</text>')
-    for ty in _ticks(0, vmax, 4):
-        yy = top + ph - (ty / vmax) * ph
-        out.append(f'<text x="{left-8}" y="{yy+4:.1f}" font-size="11" fill="#78909c" text-anchor="end">{round(ty, 2):g}</text>')
-    if ylabel:
-        out.append(f'<text transform="translate(18,{top+ph/2:.0f}) rotate(-90)" font-size="11" fill="#607d8b" text-anchor="middle">{ylabel}</text>')
-    out.append('</svg>')
-    return ''.join(out)
-

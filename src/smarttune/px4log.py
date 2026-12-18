@@ -1,0 +1,681 @@
+"""PX4 .ulg 适配层。
+
+把 ULog 里的数据整理成 analyze.py 期望的消息结构（沿用 ArduPilot 的列名），
+这样质量门、振动、速率环、延迟、阶跃、PSD、事件这些通用分析可以直接复用。
+所有换算（rad/s → deg/s、四元数 → 欧拉角、控制量 → 1000–2000 的 PWM 刻度）都在这里做完，
+分析层不知道自己在读 PX4 日志，只有少数几处（参数表、EKF 新息定义、悬停油门口径）按 flavor 分支。
+
+列名对照（PX4 源 → 本项目用的列名）：
+    vehicle_rates_setpoint / vehicle_angular_velocity → RATE  (RDes/R/PDes/P/YDes/Y, deg/s)
+    vehicle_attitude / vehicle_attitude_setpoint      → ATT   (Roll/DesRoll/Pitch/DesPitch/Yaw/DesYaw)
+    vehicle_imu_status.accel_vibration_metric         → VIBE  (VibeX/Y/Z，削顶取 accel_clipping)
+    actuator_motors.control[0..3]                     → RCOU  (1000+1000*c，8 路)
+    battery_status                                    → BAT   (Volt/Curr/CurrTot)
+    sensor_combined                                   → IMU   (GyrX/Y/Z deg/s)
+    logged_messages + actuator_armed                  → MSG
+    vehicle_status.nav_state                          → MODE
+"""
+import collections
+import os
+from types import SimpleNamespace
+
+import numpy as np
+
+from . import config
+
+# PX4 nav_state 枚举（msg/versioned/VehicleStatus.msg，v1.18）
+PX4_MODE_NAMES = {
+    0: 'Manual 手动', 1: 'Altitude 定高', 2: 'Position 定点', 3: 'Mission 任务',
+    4: 'Loiter 悬停', 5: 'RTL 返航', 6: 'Position Slow', 7: 'Guided Course',
+    8: 'Altitude Cruise', 9: 'FREE3', 10: 'Acro 特技', 12: 'Descend 下降',
+    13: 'Termination 终止', 14: 'Offboard 外部', 15: 'Stabilized 自稳',
+    17: 'Takeoff 起飞', 18: 'Land 降落', 19: 'Follow 跟随', 20: 'Precision Land',
+    21: 'Orbit 绕圈', 22: 'VTOL Takeoff',
+}
+for _i in range(8):
+    PX4_MODE_NAMES[23 + _i] = f'External{_i + 1}'
+
+VEHICLE_TYPES = {0: '未指定', 1: '多旋翼', 2: '固定翼', 3: '车船', 4: '地面站', 5: '飞艇',
+                 6: '直升机', 7: '扑翼', 8: '飞艇气囊', 9: '火箭', 10: '地面履带',
+                 11: 'VTOL 垂起', 12: '飞艇刚性', 13: '相机', 14: '充电桩', 15: 'FLARM',
+                 16: '伺服', 17: 'ODID', 18: 'Decar', 19: '云台', 20: 'ADSB'}
+
+# 失效保护里真正要提的位（failsafe_flags），mode_req_* 那类只是模式需求位，不算
+FAILSAFE_NAMES = {
+    'manual_control_signal_lost': '遥控信号丢失', 'gcs_connection_lost': '地面站断连',
+    'battery_warning': '电池低电警告', 'battery_low_remaining_time': '电池剩余时间不足',
+    'battery_unhealthy': '电池不健康', 'fd_critical_failure': '关键故障检测',
+    'fd_esc_arming_failure': '电调解锁失败', 'fd_imbalanced_prop': '动力不平衡',
+    'fd_motor_failure': '电机故障', 'fd_alt_loss': '高度丢失',
+    'geofence_breached': '电子围栏越界', 'mission_failure': '任务失败',
+    'wind_limit_exceeded': '风速超限', 'position_accuracy_low': '定位精度低',
+    'navigator_failure': '航点导航故障', 'gnss_lost': 'GPS 丢失',
+    'offboard_control_signal_lost': '外部控制信号丢失', 'home_position_invalid': '原点无效',
+    'local_position_invalid': '本地位置无效', 'local_velocity_invalid': '本地速度无效',
+    'global_position_invalid': '全局位置无效', 'auto_mission_missing': '任务未加载',
+    'angular_velocity_invalid': '角速度无效', 'attitude_invalid': '姿态无效',
+}
+
+MSG_NOTES_PX4 = [
+    ('Takeoff detected', '检测到起飞'),
+    ('Landing detected', '检测到接地'),
+    ('Armed by', '解锁'),
+    ('Disarmed by', '上锁'),
+    ('Kill engaged', 'Kill 开关被触发，动力被切断'),
+    ('Flight termination', '飞行终止（Flight termination）被激活'),
+    ('Failsafe', '失效保护触发'),
+    ('Preflight Fail', '预检未通过（地面阶段常见）'),
+    ('GPS Glitch', 'GPS 跳变'),
+    ('EKF', 'EKF 解算提示'),
+]
+
+
+def _ds(u, name, inst=0):
+    """取一个数据集的所有字段为 numpy 数组；没有就 None。"""
+    for d in u.data_list:
+        if d.name == name and d.multi_id == inst:
+            return {k: np.asarray(v, dtype=float) for k, v in d.data.items()}
+    return None
+
+
+def _decode_version(rel):
+    rel = int(rel or 0)
+    major = (rel >> 24) & 0xFF
+    minor = (rel >> 16) & 0xFF
+    patch = (rel >> 8) & 0xFF
+    if major == 0:
+        return ''
+    return f'v{major}.{minor}.{patch}'
+
+
+def _q2euler(w, x, y, z):
+    roll = np.degrees(np.arctan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)))
+    pitch = np.degrees(np.arcsin(np.clip(2 * (w * y - z * x), -1, 1)))
+    yaw = np.degrees(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+    return roll, pitch, yaw
+
+
+def _runs(ts, flags):
+    """把布尔序列里为真的连续段合并成 [(t0, t1)]。"""
+    out = []
+    on = None
+    for i, f in enumerate(flags):
+        if f and on is None:
+            on = i
+        elif not f and on is not None:
+            out.append((float(ts[on]), float(ts[i - 1])))
+            on = None
+    if on is not None:
+        out.append((float(ts[on]), float(ts[len(flags) - 1])))
+    return out
+
+
+class Log:
+    """和 analyze.Log 同样的鸭子接口：by / idx / parm / t / raw / formats / t0 / t1 / duration。"""
+
+    is_px4 = True
+
+    def __init__(self, path):
+        try:
+            from pyulog import ULog
+        except ImportError as e:                     # pragma: no cover
+            raise RuntimeError('读 .ulg 需要 pyulog，先 pip install pyulog') from e
+        self.path = path
+        self.size = os.path.getsize(path)
+        try:
+            u = ULog(path)
+        except Exception as e:                       # noqa: BLE001
+            raise ValueError(f'读不了这份 .ulg：{e}') from e
+        if not u.data_list:
+            raise ValueError('日志里没有任何数据集')
+        self.ulog = u                              # 教学页要拿全部原始数据集（含未进白名单的）
+        info = dict(u.msg_info_dict or {})
+        self.info = info
+        self.ver = _decode_version(info.get('ver_sw_release'))
+        self.sys_name = info.get('sys_name', 'PX4')
+        self.firmware = f'{self.sys_name} {self.ver}'.strip() if self.ver else f'{self.sys_name}（版本未知）'
+        self.board = info.get('ver_hw') or 'PX4 飞控'
+        self.sys_uuid = info.get('sys_uuid', '')
+        self.corruption = bool(getattr(u, 'file_corruption', False))
+        self.dropouts = len(getattr(u, 'dropouts', []) or [])
+
+        # ---- 参数 ----
+        self.parm = {}
+        for k, v in (u.initial_parameters or {}).items():
+            try:
+                self.parm[k] = float(v)
+            except (TypeError, ValueError):
+                self.parm[k] = v
+        for ch in (getattr(u, 'changed_parameters', None) or []):
+            if isinstance(ch, (tuple, list)) and len(ch) >= 3:
+                try:
+                    self.parm[ch[1]] = float(ch[2])
+                except (TypeError, ValueError):
+                    pass
+
+        self.by = collections.defaultdict(list)
+        self.col_index = {}
+        self.formats = {}
+        self.raw = []
+        self._nrec = 0
+        self.ds = {}
+
+        # ---- 姿态（20 Hz） ----
+        att = _ds(u, 'vehicle_attitude')
+        if att is not None and len(att['timestamp']):
+            t = att['timestamp']
+            r, p, yaw = _q2euler(att['q[0]'], att['q[1]'], att['q[2]'], att['q[3]'])
+            sp = _ds(u, 'vehicle_attitude_setpoint')
+            if sp is not None and len(sp['timestamp']):
+                ts = sp['timestamp']
+                rs, ps, ys = _q2euler(sp['q_d[0]'], sp['q_d[1]'], sp['q_d[2]'], sp['q_d[3]'])
+                rd = np.interp(t, ts, rs)
+                pd_ = np.interp(t, ts, ps)
+                yd = np.interp(t, ts, np.unwrap(np.radians(ys)) * 180 / np.pi)
+            else:
+                rd, pd_, yd = r, p, yaw
+            rows = [(float(t[i]), 0, float(r[i]), float(rd[i]), 0.0,
+                     float(p[i]), float(pd_[i]), 0.0, float(yaw[i]), float(yd[i]), 0.0)
+                    for i in range(len(t))]
+            self._add('ATT', ['TimeUS', 'I', 'Roll', 'DesRoll', 'RollErr', 'Pitch', 'DesPitch',
+                              'PitchErr', 'Yaw', 'DesYaw', 'YawErr'], rows)
+
+        # ---- 角速率（50 Hz） ----
+        rsp = _ds(u, 'vehicle_rates_setpoint')
+        gyr = _ds(u, 'vehicle_angular_velocity')
+        if rsp is not None and gyr is not None and len(rsp['timestamp']):
+            t = rsp['timestamp']
+            tg = gyr['timestamp']
+            rad2deg = 180.0 / np.pi
+            rdes = rsp['roll'] * rad2deg
+            pdes = rsp['pitch'] * rad2deg
+            ydes = rsp['yaw'] * rad2deg
+            r = np.interp(t, tg, gyr['xyz[0]']) * rad2deg
+            p = np.interp(t, tg, gyr['xyz[1]']) * rad2deg
+            y = np.interp(t, tg, gyr['xyz[2]']) * rad2deg
+            rows = [(float(t[i]), float(rdes[i]), float(r[i]), float(pdes[i]), float(p[i]),
+                     float(ydes[i]), float(y[i])) for i in range(len(t))]
+            self._add('RATE', ['TimeUS', 'RDes', 'R', 'PDes', 'P', 'YDes', 'Y'], rows)
+
+        # ---- 振动（vehicle_imu_status，1 Hz；PX4 自己的 accel/gyro_vibration_metric） ----
+        st = _ds(u, 'vehicle_imu_status')
+        if st is not None and len(st['timestamp']):
+            t = st['timestamp']
+            acc_v = st['accel_vibration_metric']
+            clip = sum(st.get(f'accel_clipping[{i}]', np.zeros(len(t))) for i in range(3))
+            rows = [(float(t[i]), 0, float(acc_v[i]), float(acc_v[i]), float(acc_v[i]), float(clip[i]))
+                    for i in range(len(t))]
+            self._add('VIBE', ['TimeUS', 'I', 'VibeX', 'VibeY', 'VibeZ', 'Clip'], rows)
+            self.ds['imu_status'] = st
+
+        # ---- 电机输出（actuator_motors，10 Hz → 1000–2000 伪 PWM） ----
+        mot = _ds(u, 'actuator_motors')
+        if mot is not None and len(mot['timestamp']):
+            t = mot['timestamp']
+            ctrl = []
+            for i in range(12):
+                k = f'control[{i}]'
+                if k in mot:
+                    ctrl.append(mot[k])
+            if ctrl:
+                arr = np.vstack(ctrl).T                     # (N, n)
+                n = min(8, arr.shape[1])
+                pwm = 1000.0 + 1000.0 * np.where(np.isfinite(arr[:, :n]), arr[:, :n], 0.0)
+                rows = [tuple([float(t[i])] + [float(v) for v in pwm[i]]) for i in range(len(t))]
+                cols = ['TimeUS'] + [f'C{j + 1}' for j in range(n)]
+                self._add('RCOU', cols, rows)
+                self.ds['motors'] = mot
+
+        # ---- 电池（5 Hz） ----
+        bat = _ds(u, 'battery_status')
+        if bat is not None and len(bat['timestamp']):
+            t = bat['timestamp']
+            rows = [(float(t[i]), 0, float(bat['voltage_v'][i]), 0.0, float(bat['current_a'][i]),
+                     float(bat['discharged_mah'][i])) for i in range(len(t))]
+            self._add('BAT', ['TimeUS', 'I', 'Volt', 'VoltR', 'Curr', 'CurrTot'], rows)
+
+        # ---- IMU（sensor_combined，200 Hz） ----
+        sc = _ds(u, 'sensor_combined')
+        if sc is not None and len(sc['timestamp']):
+            t = sc['timestamp']
+            g = [sc.get(f'gyro_rad[{i}]', np.zeros(len(t))) for i in range(3)]
+            a = [sc.get(f'accelerometer_m_s2[{i}]', np.zeros(len(t))) for i in range(3)]
+            k = 180.0 / np.pi
+            rows = [(float(t[i]), 0, float(g[0][i] * k), float(g[1][i] * k), float(g[2][i] * k),
+                     float(a[0][i]), float(a[1][i]), float(a[2][i])) for i in range(len(t))]
+            self._add('IMU', ['TimeUS', 'I', 'GyrX', 'GyrY', 'GyrZ', 'AccX', 'AccY', 'AccZ'], rows)
+
+        # ---- 解锁/上锁事件 → MSG ----
+        arm = _ds(u, 'actuator_armed')
+        if arm is not None and len(arm['timestamp']):
+            t = arm['timestamp']
+            st_ = (arm['armed'] > 0.5).astype(int)
+            prev = None
+            for i in range(len(t)):
+                if prev is not None and st_[i] != prev:
+                    self.by['MSG'].append((float(t[i]), 'Armed' if st_[i] else 'Disarmed'))
+                prev = st_[i]
+            self.ds['armed'] = arm
+
+        # ---- 飞控打印的日志信息 → MSG ----
+        for m in (u.logged_messages or []):
+            txt = (getattr(m, 'message', '') or '').strip().rstrip('\x00').strip()
+            if txt:
+                self.by['MSG'].append((float(getattr(m, 'timestamp', 0)), txt))
+        self.by['MSG'].sort(key=lambda r: r[0])
+
+        # ---- 模式切换 → MODE（行里存 PX4 nav_state） ----
+        vs = _ds(u, 'vehicle_status')
+        if vs is not None and len(vs['timestamp']):
+            t = vs['timestamp']
+            ns = vs['nav_state'].astype(int)
+            self.by['MODE'].append((float(t[0]), int(ns[0])))
+            for i in range(1, len(t)):
+                if ns[i] != ns[i - 1]:
+                    self.by['MODE'].append((float(t[i]), int(ns[i])))
+            self.ds['vehicle_status'] = vs
+
+        # ---- 其它可能要用的原始数据 ----
+        for nm in ('estimator_innovation_test_ratios', 'estimator_status', 'estimator_status_flags',
+                   'hover_thrust_estimate', 'vehicle_local_position',
+                   'vehicle_local_position_setpoint', 'failsafe_flags',
+                   'manual_control_setpoint', 'rate_ctrl_status',
+                   'autotune_attitude_control_status', 'vehicle_thrust_setpoint',
+                   'trajectory_setpoint'):
+            d = _ds(u, nm)
+            if d is not None:
+                self.ds[nm] = d
+
+        # ---- 时间基准 ----
+        stamps = [rows[0][0] for rows in self.by.values() if rows]
+        self.t0 = min(stamps) if stamps else 0.0
+        for nm in ('RATE', 'ATT', 'IMU', 'VIBE'):
+            if self.by.get(nm):
+                self.t1 = self.by[nm][-1][0]
+                break
+        else:
+            self.t1 = max(rows[-1][0] for rows in self.by.values() if rows) if stamps else 0.0
+        self.time_resets = 0
+
+        # 伪格式表：让 cmd_inspect / parse_coverage 能照常用
+        for nm in self.by:
+            cols = self.col_index.get(nm, [])
+            self.formats[nm] = SimpleNamespace(name=nm, columns=cols, length=0)
+        self.raw = [(nm, (), 0) for nm in self.by]
+        if self.raw:
+            last = self.raw[-1]
+            self.raw[-1] = (last[0], last[1], max(0, self.size - 1))
+        self._nrec = sum(len(v) for v in self.by.values())
+
+    # ---- 和 analyze.Log 相同的接口 ----
+    def _add(self, name, cols, rows):
+        self.by[name] = rows
+        self.formats[name] = SimpleNamespace(name=name, columns=cols, length=0)
+        self.col_index[name] = {c: i for i, c in enumerate(cols)}
+
+    def idx(self, msg, col, default=None):
+        return self.col_index.get(msg, {}).get(col, default)
+
+    def t(self, tus):
+        return (tus - self.t0) / 1e6
+
+    @property
+    def duration(self):
+        return (self.t1 - self.t0) / 1e6
+
+    @property
+    def mode_names(self):
+        return PX4_MODE_NAMES
+
+    # ---- 元信息 ----
+    def frame_text(self):
+        vt = ''
+        vs = self.ds.get('vehicle_status')
+        if vs is not None and len(vs.get('vehicle_type', [])):
+            vt = VEHICLE_TYPES.get(int(vs['vehicle_type'][0]), str(int(vs['vehicle_type'][0])))
+        auto = self.parm.get('SYS_AUTOSTART')
+        bits = [b for b in (vt, f'SYS_AUTOSTART {int(auto)}' if isinstance(auto, (int, float)) else '') if b]
+        return ' · '.join(bits) or '未知机型'
+
+    def hover_estimate_valid_pct(self):
+        """EKF 悬停推力估计 valid 的时间占比（%）；没有数据集返回 0。"""
+        h = self.ds.get('hover_thrust_estimate')
+        if h is None or not len(h.get('timestamp', [])):
+            return 0.0
+        v = h.get('valid')
+        if v is None or not len(v):
+            return 100.0
+        return float(np.mean(np.asarray(v) > 0.5) * 100.0)
+
+    def hover_estimate(self):
+        """hover_thrust_estimate 里 valid=1 的中位数；没有就 None。"""
+        h = self.ds.get('hover_thrust_estimate')
+        if h is None or not len(h.get('timestamp', [])):
+            return None
+        v = h.get('hover_thrust')
+        valid = h.get('valid', np.ones(len(v)))
+        m = valid > 0.5
+        if m.sum() < 5:
+            m = np.ones(len(v), bool)
+        vals = v[m]
+        vals = vals[np.isfinite(vals)]
+        return float(np.median(vals)) if len(vals) else None
+
+
+# ───────────────────────── PX4 专用的检查 / 建议 / 结论 ─────────────────────────
+
+def ekf_health(log):
+    """用 estimator_innovation_test_ratios（PX4 的检验比，>1 表示超过闸门、该观测被拒）。"""
+    d = log.ds.get('estimator_innovation_test_ratios')
+    if d is None or not len(d.get('timestamp', [])):
+        return None
+    def _norm(keys):
+        arrs = [d[k] for k in keys if k in d]
+        if not arrs:
+            return None
+        a = np.vstack(arrs)
+        return np.sqrt(np.sum(a ** 2, axis=0)) if len(arrs) > 1 else np.abs(arrs[0])
+    res = {}
+    for name, keys in (('vel', ('gps_hvel[0]', 'gps_hvel[1]')), ('pos', ('gps_hpos[0]', 'gps_hpos[1]')),
+                       ('mag', ('mag_field[0]', 'mag_field[1]', 'mag_field[2]')),
+                       ('hgt', ('baro_vpos',)), ('rng', ('rng_vpos',))):
+        a = _norm(keys)
+        if a is None:
+            continue
+        a = a[np.isfinite(a)]
+        if not len(a):
+            continue
+        res[f'{name}_p95'] = round(float(np.percentile(a, 95)), 2)
+        res[f'{name}_over1'] = round(float(100 * np.mean(a > 1.0)), 1)
+    if not res:
+        return None
+    fl = log.ds.get('estimator_status_flags')
+    if fl is not None:
+        for key, lab in (('cs_mag_hdg', 'mag_hdg'), ('cs_mag_3d', 'mag_3d'), ('cs_mag', 'mag')):
+            if key in fl and len(fl[key]):
+                res[f'{lab}_on'] = round(float(np.mean(fl[key] > 0.5)) * 100, 0)
+    worst = max(res.get(f'{k}_p95', 0) for k in ('vel', 'pos', 'mag', 'hgt'))
+    healthy = all(res.get(f'{k}_p95', 0) < 1.0 for k in ('vel', 'pos', 'mag', 'hgt'))
+    if healthy:
+        res['verdict'] = 'EKF 检验比都在 1 以内：GPS/磁力计/气压的观测基本都被接受，没有解算异常的证据'
+    else:
+        bits = []
+        if res.get('mag_p95', 0) >= 1.0 or res.get('mag_over1', 0) > 5:
+            bits.append(f'磁力计检验比 p95 {res.get("mag_p95")}，{res.get("mag_over1")}% 的时间超过闸门'
+                        + (f'（罗盘航向被用了 {res.get("mag_hdg_on")}% 的时间）' if 'mag_hdg_on' in res else ''))
+        if res.get('vel_p95', 0) >= 1.0 or res.get('pos_p95', 0) >= 1.0:
+            bits.append(f'GPS 检验比 vel {res.get("vel_p95")} / pos {res.get("pos_p95")}')
+        if res.get('hgt_p95', 0) >= 1.0 or res.get('rng_p95', 0) >= 1.0:
+            bits.append(f'高度检验比 baro {res.get("hgt_p95")} / rng {res.get("rng_p95")}')
+        res['verdict'] = ('有观测的检验比超过 1（>1 = 超过闸门、该观测被拒）：' + '；'.join(bits or [f'最大 {worst}']))
+    res['kind'] = 'px4_test_ratio'
+    return res
+
+
+def failsafe_events(log):
+    """真正触发的失效保护：vehicle_status.failsafe 的置位区间 + 由 0 变 1 且持续 ≥1 s 的 failsafe_flags。
+
+    注意 failsafe_flags 里 offboard_control_signal_lost / auto_mission_missing / global_position_invalid
+    这类位在“根本没进过对应模式”时会一直为 1，那是“若要用就会失效”，不是失效保护被触发——
+    所以只报日志里曾经是 0、后来变 1 的位。
+    """
+    out = []
+    vs = log.ds.get('vehicle_status')
+    if vs is not None and 'failsafe' in vs and len(vs['failsafe']):
+        t = vs['timestamp']
+        for a, b in _runs(t, vs['failsafe'] > 0.5):
+            if (b - a) / 1e6 >= 0.5:
+                out.append(dict(name='failsafe', label='vehicle_status.failsafe 置位',
+                                t0=round(log.t(a), 1), t1=round(log.t(b), 1)))
+    d = log.ds.get('failsafe_flags')
+    if d is None or not len(d.get('timestamp', [])):
+        return out
+    t = d['timestamp']
+    for k, label in FAILSAFE_NAMES.items():
+        if k not in d:
+            continue
+        f = d[k] > 0.5
+        if not f.any() or f.all():
+            continue            # 一直为 1 = 该模式需求从未满足，不是新发生的失效保护
+        for a, b in _runs(t, f):
+            if (b - a) / 1e6 >= 1.0:
+                out.append(dict(name=k, label=label, t0=round(log.t(a), 1), t1=round(log.t(b), 1)))
+    return out
+
+
+def hover_metrics(log):
+    """静悬段指标：摇杆回中、机体基本水平的窗口里，量速率环 RMS、姿态跟踪、高度跟踪。
+
+    判据和 ArduPilot 那套一致：速率环 RMS < 5 deg/s、姿态跟踪 < 2 deg、高度误差 < 0.1 m。
+    静悬的判定优先用 manual_control_setpoint（摇杆回中 ±0.08、油门 ±0.15），没有就退回“姿态小 + 速度小”。
+    """
+    if getattr(log, '_hover_cache', 'unset') != 'unset':
+        return log._hover_cache
+    if not log.by.get('RATE') or not log.by.get('ATT'):
+        log._hover_cache = None
+        return None
+    rate = np.array(log.by['RATE'], float)
+    att = np.array(log.by['ATT'], float)
+    t = rate[:, 0]
+    roll = np.interp(t, att[:, 0], att[:, 2])
+    pitch = np.interp(t, att[:, 0], att[:, 5])
+    rdes, r = rate[:, 1], rate[:, 2]
+    pdes, p = rate[:, 3], rate[:, 4]
+    ok = (np.abs(roll) < 10) & (np.abs(pitch) < 10)
+    mcs = log.ds.get('manual_control_setpoint')
+    if mcs is not None and len(mcs.get('timestamp', [])):
+        mt = mcs['timestamp']
+        ok &= (np.abs(np.interp(t, mt, mcs['roll'])) < 0.08)
+        ok &= (np.abs(np.interp(t, mt, mcs['pitch'])) < 0.08)
+        ok &= (np.abs(np.interp(t, mt, mcs['throttle'])) < 0.15)
+    else:
+        ok &= (np.abs(roll) < 5) & (np.abs(pitch) < 5)
+        lp = log.ds.get('vehicle_local_position')
+        if lp is not None and len(lp.get('timestamp', [])):
+            vz = np.interp(t, lp['timestamp'], lp['vz'])
+            spd = np.hypot(np.interp(t, lp['timestamp'], lp['vx']), np.interp(t, lp['timestamp'], lp['vy']))
+            ok &= (np.abs(vz) < 0.15) & (spd < 0.2)
+    armed = log.ds.get('armed')
+    if armed is not None and len(armed.get('timestamp', [])):
+        ok &= np.interp(t, armed['timestamp'], armed['armed']) > 0.5
+    ok &= (np.abs(rdes) < 15) & (np.abs(pdes) < 15)
+    n = int(ok.sum())
+    if n < 50:                       # 不到 1 s 的静悬，不给数
+        log._hover_cache = None
+        return None
+    dur = float(n * np.median(np.diff(t)) / 1e6)
+    out = dict(samples=n, seconds=round(dur, 1),
+               rate_roll_rms=round(float(np.sqrt(np.mean((rdes[ok] - r[ok]) ** 2))), 2),
+               rate_pitch_rms=round(float(np.sqrt(np.mean((pdes[ok] - p[ok]) ** 2))), 2))
+    # 姿态跟踪：同一批时间点上（把静悬掩码插到 20 Hz 姿态序列）
+    at_ok = (np.interp(att[:, 0], t, ok.astype(float)) > 0.5) & (np.abs(att[:, 2]) < 10) & (np.abs(att[:, 5]) < 10)
+    if at_ok.sum() >= 30:
+        out['att_roll_rms'] = round(float(np.sqrt(np.mean((att[at_ok, 3] - att[at_ok, 2]) ** 2))), 2)
+        out['att_pitch_rms'] = round(float(np.sqrt(np.mean((att[at_ok, 6] - att[at_ok, 5]) ** 2))), 2)
+    lp = log.ds.get('vehicle_local_position')
+    lps = log.ds.get('vehicle_local_position_setpoint')
+    if lp is not None and lps is not None and len(lps.get('timestamp', [])) and len(lp.get('timestamp', [])):
+        lt = lp['timestamp']
+        in_hover = np.interp(lt, t, ok.astype(float)) > 0.5
+        if 'vz' in lp:
+            quiet = (np.abs(lp['vz']) < 0.1) & (np.hypot(lp['vx'], lp['vy']) < 0.1)
+            in_hover &= quiet
+        dz = lp['z'] - np.interp(lt, lps['timestamp'], lps['z'])
+        mz = in_hover & (np.abs(dz) < 1.0) & np.isfinite(dz)
+        if mz.sum() > 10:
+            out['alt_err_rms'] = round(float(np.sqrt(np.mean(dz[mz] ** 2))), 3)
+    log._hover_cache = out
+    return out
+
+
+def audit(log, th, defs):
+    p = log.parm
+    out = []
+    for ax in ('ROLL', 'PITCH'):
+        P = p.get(f'MC_{ax}RATE_P'); D = p.get(f'MC_{ax}RATE_D')
+        if P and D:
+            ratio = D / P
+            if ratio > 0.04:
+                out.append(dict(level='warn',
+                                text=f'MC_{ax}RATE_D / MC_{ax}RATE_P = {ratio:.3f}（默认量级 0.020）：'
+                                     f'D 相对 P 偏大，会放大高频振动进入电机输出'))
+    ff = p.get('MC_REF_FF')
+    if ff and ff > 0.3:
+        out.append(dict(level='info',
+                        text=f'MC_REF_FF = {ff:.2f}（默认 0）：参考模型前馈开得越大，杆量→姿态指令越“硬”，'
+                             f'静悬时对噪声的放大也越大；静悬抖/太硬先降到 0.35 以内（实测 1.0 → 0.35 静悬 RMS 降回 2–4 deg/s）'))
+    alt = p.get('MPC_ALT_MODE'); ref = p.get('EKF2_HGT_REF')
+    if alt is not None and ref is not None and int(alt) == 2 and int(ref) == 1:
+        out.append(dict(level='info',
+                        text='MPC_ALT_MODE = 2（贴地保持）+ EKF2_HGT_REF = 1（GNSS 高度）：'
+                             '定高会跟着 GPS 高度和相对地面高度走，容易出现“油门回中还往上爬”'))
+    if log.corruption:
+        out.append(dict(level='warn', text='ULog 报文件损坏（file_corruption）：指标只覆盖能读出来的那部分时长'))
+    if log.dropouts:
+        out.append(dict(level='info', text=f'日志有 {log.dropouts} 次丢包（dropout）'))
+    return out
+
+
+def suggestions(log, th, vib, mot, att, rate, prev=None, defs=None, ranges=None, pm_version='', delay=None):
+    p = log.parm
+    out = []
+    vib_bad = bool(vib) and (vib[0]['p95'][2] > th['vibe_warn'] or vib[0]['clip_sum'] > 0)
+
+    if vib_bad:
+        out.append(dict(param='（所有 PID 增益）', current='—', suggested='暂不改',
+                        reason=f'振动指标 p95 {vib[0]["p95"][2]:.1f} m/s²、削顶 {vib[0]["clip_sum"]} 次；'
+                               f'先把桨、电机、减震处理好再谈增益', confidence='高'))
+    # 速率环增益校核：辨识 → 模型设计 → （有则）autotune 校核
+    sugs, info = gain_check(log, th, vib, rate, delay)
+    log._gain_info = info
+    out.extend(sugs)
+    hov = p.get('MPC_THR_HOVER')
+    he = log.hover_estimate()
+    real = (mot or {}).get('hover_throttle')
+    if hov and real and abs(real - hov) > 0.04:
+        # v1.18：EKF 的 hover_thrust_estimate 有效后 mc_pos_control 直接拿它当悬停推力
+        #（MulticopterPositionControl.cpp 里 _hover_thrust_estimate_sub → _control.updateHoverThrust），
+        # MPC_THR_HOVER 只是估计收敛前的初值，所以它跟实测对不上 ≠ 手感/高度问题。
+        out.append(dict(param='MPC_THR_HOVER', current=round(hov, 3),
+                        suggested=round(he if he else real, 2),
+                        reason=f'实测悬停推力 {real:.3f}（四路电机 control 均值中位）'
+                               + (f'，EKF hover_thrust_estimate {he:.3f}' if he else '')
+                               + f'，参数写 {hov:.2f}。注意 v1.18 在 EKF 估计有效（本日志 '
+                                 f'{log.hover_estimate_valid_pct():.0f}% 时间）时直接用它当悬停推力，'
+                                 f'MPC_THR_HOVER 只是收敛前的初值——改它只是让起飞那几秒更准，'
+                                 f'不是这次手感问题的原因', confidence='低'))
+
+    return out
+
+
+def gain_check(log, th, vib, rate, delay=None):
+    """包一层缓存：px4gain.suggest 只跑一次（roll+pitch 辨识各要 2 段窗口，约 4 s）。"""
+    if getattr(log, '_gain_cache', None) is not None:
+        return log._gain_cache
+    from . import px4gain
+    hv = hover_metrics(log)
+    vib_bad = bool(vib) and (vib[0]['p95'][2] > th['vibe_warn'] or vib[0]['clip_sum'] > 0)
+    sugs, info = px4gain.suggest(log, hv, rate, delay, th, vib_bad)
+    try:
+        info['extra'] = px4gain.extra_metrics(log, hv)
+    except Exception:                                    # noqa: BLE001
+        pass
+    log._gain_cache = (sugs, info)
+    return log._gain_cache
+
+
+def findings(log, meta_, vib, mot, bat, att, audit_, th, rate=None, delay=None, defs=None):
+    from . import analyze
+    p = log.parm
+    out = analyze.findings_common(log, meta_, vib, att, th, rate=rate, delay=delay)
+    try:
+        from . import px4gain as _g
+        jm = _g.jerk_metrics(log)
+    except Exception:                                   # noqa: BLE001
+        jm = None
+    if jm and jm.get('slew_med') is not None and jm.get('slew_med', 0) > _g.SLEW_LIMIT:
+        j = p.get('MPC_JERK_MAX')
+        hov, _src = _g._hover_thr(log)
+        exp = (j or 0) * hov / _g.G_ACC
+        if jm['slew_med'] >= 0.55 * exp:
+            out.append(dict(level='warn', title='油门回杆瞬间竖向跳：MPC_JERK_MAX 放行太快',
+                            evidence=f'回杆 0.4 s 窗内推力设定最大变化率中位 {jm["slew_med"]:.2f} /s'
+                                     f'（p95 {jm["slew_p95"]:.2f}），理论 jerk×hover/g = '
+                                     f'{j:.0f}×{hov:.2f}/9.81 = {exp:.2f} /s；回杆推力峰峰 '
+                                     f'{jm["swing_med"]:.2f} 在 {jm["swing_med"] / jm["slew_med"]:.2f} s 内走完'
+                                     + (f'；松杆→开始减速 {jm["brake_onset"]:.2f} s（偏快）' if jm.get('brake_onset') is not None else ''),
+                            action='按建议表把 MPC_JERK_MAX 降下来（它同时管竖向油门和水平刹车）；'
+                                   '降到预算值后松杆刹车会稍慢一点，属正常代价'))
+    elif jm and jm.get('brake_onset') is not None and jm['brake_onset'] > _g.BRAKE_ONSET_LIMIT:
+        out.append(dict(level='warn', title='松杆后刹车启动偏迟',
+                        evidence=f'水平松杆→开始减速的延迟中位 {jm["brake_onset"]:.2f} s（{jm["n_h"]} 次有效，判据 ≤0.4 s）；'
+                                 f'回杆推力斜率仅 {jm["slew_med"]:.2f} /s，MPC_JERK_MAX={p.get("MPC_JERK_MAX", float("nan")):.0f}',
+                        action='按建议表把 MPC_JERK_MAX 提一档（单步最多一倍），升完看回杆推力斜率不超过 2 /s'))
+    hov = p.get('MPC_THR_HOVER')
+    if mot and hov and mot.get('hover_throttle'):
+        real = mot['hover_throttle']
+        if abs(real - hov) > 0.03:
+            he = log.hover_estimate()
+            out.append(dict(level='info', title='MPC_THR_HOVER（初值）与实测悬停推力有差，不是主因',
+                            evidence=f'参数写 {hov:.2f}，四路电机输出均值中位 {real:.3f}'
+                                     + (f'，EKF hover_thrust_estimate {he:.3f}' if he else '')
+                                     + f'；v1.18 在 EKF 估计有效（{log.hover_estimate_valid_pct():.0f}% 时间）时'
+                                       f'直接拿它当悬停推力，参数只当收敛前的初值',
+                            action='次要项：想对齐可以按 EKF 值改（见建议表，把握 低），'
+                                   '不改不影响定高/定点的稳；不要把它当成手感问题的原因'))
+    hv = hover_metrics(log)
+    if hv:
+        rr, rp = hv.get('rate_roll_rms', 0), hv.get('rate_pitch_rms', 0)
+        if max(rr, rp) > 5.0:
+            ff = p.get('MC_REF_FF') or 0
+            if ff >= 0.6:
+                act = (f'MC_REF_FF={ff:.2f} 偏大（默认 0）：姿态目标的抖动被参考模型前馈放大后灌进速率环，'
+                       f'先把 MC_REF_FF 降到 0.35 复飞（见建议表），再重新分析这一条')
+            elif hv.get('att_roll_rms') is not None and max(hv.get('att_roll_rms') or 0, hv.get('att_pitch_rms') or 0) > 2.0:
+                act = '姿态跟踪也超 2°：先看速率环增益（见建议表）和延迟，别动位置环'
+            else:
+                act = ('看建议表里速率环 P/D 的候选值（辨识+模型设计给出），按单步走；'
+                       '若表里写「暂不改」是两段窗口辨识对不上，先按「下一步采集清单」重飞一段再分析')
+            out.append(dict(level='warn', title='静悬段速率环跟踪偏大',
+                            evidence=f'静悬 {hv["seconds"]} s（摇杆回中、姿态 <10°）：速率环 RMS 横滚 {rr:.1f} / '
+                                     f'俯仰 {rp:.1f} deg/s（判据 <5）',
+                            action=act))
+        ar, ap_ = hv.get('att_roll_rms'), hv.get('att_pitch_rms')
+        if ar is not None and max(ar, ap_) > 2.0:
+            out.append(dict(level='warn', title='静悬段姿态跟踪误差偏大',
+                            evidence=f'期望姿态与实际姿态之差 RMS：横滚 {ar}° / 俯仰 {ap_}°（判据 <2°）',
+                            action='姿态环跟不上先查速率环和延迟，再看 MC_ROLL_P / MC_PITCH_P'))
+        az = hv.get('alt_err_rms')
+        if az is not None and az > 0.1:
+            out.append(dict(level='warn', title='静悬段高度跟踪误差偏大',
+                            evidence=f'静悬段时间里 本地 z − 设定 z 的 RMS = {az} m（判据 <0.1 m）',
+                            action='先确认高度基准：EKF2_HGT_REF（1=GNSS 高度会漂）与 MPC_ALT_MODE（2=贴地保持会跟地形起伏）'))
+    e = log.ds.get('estimator_innovation_test_ratios')
+    if e is not None and len(e.get('timestamp', [])) and 'mag_field[0]' in e:
+        a = np.sqrt(sum(e[f'mag_field[{i}]'] ** 2 for i in range(3)))
+        ov = float(np.mean(a > 1.0)) * 100
+        p95 = float(np.percentile(a, 95))
+        if p95 >= 1.0 or ov > 5:
+            out.append(dict(level='warn', title='磁力计检验比经常超闸门',
+                            evidence=f'mag_field 检验比 p95 {p95:.2f}，{ov:.0f}% 的时间 >1（被拒）；'
+                                     f'estimator_status_flags 里 cs_mag_hdg 只有 '
+                                     f'{float(np.mean(log.ds["estimator_status_flags"]["cs_mag_hdg"] > 0.5)) * 100:.0f}% 的时间为 1'
+                                     if log.ds.get('estimator_status_flags') is not None else
+                                     f'mag_field 检验比 p95 {p95:.2f}，{ov:.0f}% 的时间 >1（被拒）',
+                            action='室内/金属环境下常见，也可能是罗盘受电流干扰；航向被拒时 EKF 靠 GSF 用 GPS 速度撑，'
+                                   '地面静止时航向会漂。先用日志里的磁模长~0.5 G 自检，再考虑室外重标'))
+    for fs in failsafe_events(log):
+        out.append(dict(level='warn', title=f'失效保护触发：{fs["label"]}',
+                        evidence=f'{fs["t0"]:.0f}–{fs["t1"]:.0f} s（持续 {fs["t1"] - fs["t0"]:.0f} s）',
+                        action='对照这段时间的遥控/电池/定位状态，确认是真实失效还是测试时手动切的'))
+    for a in (audit_ or []):
+        head = a['text'].split('：')[0][:30]
+        out.append(dict(level=('warn' if a.get('level') in ('warn', 'major') else 'info'),
+                        title='参数体检：' + head,
+                        evidence=a['text'],
+                        action='按上表建议处理；这一条来自参数与日志实测的对照，不是通用规则'))
+    if log.corruption:
+        out.append(dict(level='warn', title='ULog 文件损坏',
+                        evidence='pyulog 报 file_corruption，能读到的只是其中一部分',
+                        action='用 QGC 或 MAVFTP 从 SD 卡重新拷一次原始 .ulg；SDLOG_MODE/SDLOG_BACKEND 是否写满'))
+    return out

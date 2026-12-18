@@ -5,6 +5,7 @@ import numpy as np
 
 from . import config
 from . import svgplot
+from . import paramcheck
 
 
 METRIC_INFO = {
@@ -14,30 +15,6 @@ METRIC_INFO = {
     'motor_spread': ('电机输出极差（μs）', '悬停段各电机输出的最大差值，越大说明某个电机或桨更吃力。'),
     'vmin': ('最低电压（V）', '整段飞行里的最低电压，掉得快说明电池老化、内阻大，或者负载过大。'),
 }
-
-
-def _defaults_note(s, m):
-    pm = s.get('pmdocs') or {}
-    if pm.get('source') == '官方元数据':
-        ver = pm.get('version') or ''
-        note = (f'默认值来自内置表（官方元数据不含默认值）；'
-                f'量程与单位来自 ArduPilot 官方元数据{("（" + ver + "）") if ver else ""}')
-        fw = (m.get('firmware') or '').split()
-        if ver and len(fw) > 1:
-            fv = fw[1].lstrip('V')
-            if fv and fv not in ver:
-                note += f'；这架是 {fw[1]}，量程可能略有出入，以固件为准'
-        return note
-    return f'默认值以内置的 ArduCopter 4.6 表为准{_fw_note(m)}（未找到官方元数据）'
-
-
-def _fw_note(m):
-    fw = m.get('firmware', '')
-    parts = fw.split()
-    ver = parts[1] if len(parts) > 1 else ''
-    if ver.startswith('V4.6'):
-        return ''
-    return f'；这架是 {ver or fw}，个别默认值可能和 4.6 不同'
 
 
 def _d_term_line(s):
@@ -75,6 +52,19 @@ def _esc(s):
     return str(s).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
 
 
+def _meaning(name):
+    info = config.PX4_PARAM_INFO.get(name) or config.PARAM_INFO.get(name) or ''
+    if not info:
+        return '（暂无大白话说明）'
+    return info.split('。')[0] + '。'
+
+
+DETAIL_CSS = """
+details.card>summary{cursor:pointer;font-size:15px;font-weight:600;color:#37474f}
+details.card[open]>summary{margin-bottom:10px}
+tr.desc td{color:#78909c;font-size:12.5px;padding-top:0}
+"""
+
 CSS = """
 :root{--ok:%(ok)s;--warn:%(warn)s;--fail:%(fail)s;--info:%(info)s;--ink:#1f2933;--mute:#6b7785;--line:#e3e8ee}
 *{box-sizing:border-box}
@@ -108,7 +98,7 @@ tr.warnp code{background:#ffe6bf;color:#8d5000}
 .ev-note{display:block;color:#78909c;font-size:12.5px;margin:1px 0 8px 0;line-height:1.55}
 .foot{color:var(--mute);font-size:12.5px}
 ul{margin:6px 0 0 18px;padding:0}li{margin:2px 0;font-size:13.5px}
-""" % dict(ok=config.COLOR['ok'], warn=config.COLOR['warn'], fail=config.COLOR['fail'], info=config.COLOR['info'])
+""" % dict(ok=config.COLOR['ok'], warn=config.COLOR['warn'], fail=config.COLOR['fail'], info=config.COLOR['info']) + DETAIL_CSS
 
 
 def render(data):
@@ -120,7 +110,7 @@ def render(data):
 <style>{CSS}</style>
 <div class="wrap">
 <div class="card">
-  <h1>PID 日志分析报告</h1>
+  <h1>参数体检报告</h1>
   <div class="sub">{_esc(m['file'])} · SmartTune {config.VERSION} · 生成于 {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}</div>
   <div class="meta">
     <div>固件<b>{_esc(m['firmware'])}</b></div>
@@ -134,6 +124,12 @@ def render(data):
   </div>
   <div class="verdict"><span class="pill" style="background:{config.COLOR['fail'] if s['verdict'].startswith('不建议') else config.COLOR['ok']}">{_esc(s['verdict'])}</span></div>
 </div>''']
+    rows_pc = paramcheck.build_rows(s)
+    html.append(f'''<div class="card"><h2>参数体检总览</h2>
+    <p style="margin:2px 0 6px">{_esc(paramcheck.summary_line(rows_pc))}</p>
+    <p class="foot">逐参数明细见下面的分组表：含义（量纲/默认）| 当前 | 判定 | 依据（本日志实测）| 建议。
+    判定为「未判」的参数会在依据里写清缺什么数据——未判不等于没问题。</p></div>''')
+    html.append(paramcheck.render_html(s, rows_pc))
 
     h = s.get('history')
     if h:
@@ -168,7 +164,7 @@ def render(data):
         <p class="foot" style="margin-top:10px">参数改动是从两份日志的参数快照里比出来的，不用手填。
         只在飞过、且两份日志都导出的情况下才有对比；改了参数但没飞，或者改了又改回来，日志里不会留痕迹。</p></div>''')
 
-    html.append('<div class="card"><h2>结论</h2>')
+    html.append('<div class="card"><h2>发现与结论</h2>')
     for f in s['findings']:
         lv = f['level'] if f['level'] in ('warn', 'info') else 'major'
         html.append(f'''<div class="find {lv}"><h3>{_esc(f['title'])}</h3>
@@ -177,33 +173,115 @@ def render(data):
     html.append('</div>')
 
     if s.get('suggestions'):
+        def _is_hold(g):
+            sv = g.get('suggested')
+            return isinstance(sv, str) and ('保持' in sv or '暂不改' in sv)
+        act_s = [g for g in s['suggestions'] if not _is_hold(g)]
+        hold_s = [g for g in s['suggestions'] if _is_hold(g)]
         rows = ''
-        for g in s['suggestions']:
+        for g in act_s:
             cur = g['current'] if isinstance(g['current'], str) else f'{g["current"]:g}'
             newv = g['suggested'] if isinstance(g['suggested'], str) else f'{g["suggested"]:g}'
-            rows += (f'<tr><td><code>{_esc(g["param"])}</code></td><td>{_esc(cur)}</td>'
-                     f'<td><b>{_esc(newv)}</b></td><td>{_esc(g["reason"])}</td><td>{_esc(g["confidence"])}</td></tr>')
-        html.append(f'''<div class="card"><h2>建议修改的参数</h2>
-        <table><tr><th>参数</th><th>当前</th><th>建议</th><th>依据</th><th>把握</th></tr>{rows}</table>
-        <p class="foot" style="margin-top:10px">这些是规则按日志算出来的单步建议，不是标准答案。
-        一次只改一项，改完复飞验证；标"暂不改"的就先别碰。
-        同目录下有一个同名 <code>.param</code> 文件，可以直接导入 Mission Planner / QGC，不用手抄。</p></div>''')
+            rows += (f'<tr><td><code>{_esc(g["param"])}</code></td><td>{_esc(_meaning(g["param"]))}</td>'
+                     f'<td>{_esc(cur)}</td><td><b>{_esc(newv)}</b></td>'
+                     f'<td>{_esc(g["reason"])}</td><td>{_esc(g["confidence"])}</td></tr>')
+        if not act_s:
+            rows = '<tr><td colspan="6" style="color:#2e7d32"><b>本趟没有要改的参数</b>（下面列出的都是「保持」）</td></tr>'
+        hold_html = ''
+        if hold_s:
+            hold_txt = '、'.join(
+                f'<code>{_esc(g["param"])}</code> '
+                + _esc(g['current'] if isinstance(g['current'], str) else f'{g["current"]:g}')
+                for g in hold_s)
+            hold_html = ('<p class="foot" style="margin-top:8px">另外 ' + str(len(hold_s))
+                         + ' 项判定合格、<b>保持不变</b>：' + hold_txt + '</p>')
+        html.append(f'''<div class="card"><h2>建议参数（单步）</h2>
+        <table><tr><th>参数</th><th>含义</th><th>当前</th><th>建议</th><th>依据</th><th>把握</th></tr>{rows}</table>{hold_html}
+        <p class="foot" style="margin-top:10px">规则按日志算出来的单步建议，不是标准答案。一次只改一项，改完复飞验证；
+        标「暂不改」的先别碰。同目录下有一个同名 <code>.param</code> 文件，可以直接导入 Mission Planner / QGC，不用手抄。</p></div>''')
 
-    html.append('<div class="card"><h2>数据质量门</h2><table><tr><th style="width:150px">检查项</th><th style="width:70px">结论</th><th>说明</th></tr>')
+    html.append('<div class="card"><h2>数据质量门</h2>'
+                '<table><tr><th style="width:150px">检查项</th><th style="width:70px">结论</th><th>说明</th></tr>')
     for c in s['checks']:
         html.append(f'<tr><td>{_esc(c["name"])}</td><td><span class="pill" style="background:{config.COLOR[c["level"]]}">{config.LABEL[c["level"]]}</span></td>'
                     f'<td>{_esc(c["detail"])}</td></tr>')
     html.append('</table></div>')
 
+    hv = s.get('hover')
+    if hv:
+        def _cell(k, fmt):
+            v = hv.get(k)
+            return '—' if v is None else fmt.format(v)
+        html.append(f'''<div class="card"><h2>静悬段指标</h2>
+        <table><tr><th>时段</th><th>速率环 RMS 横滚 / 俯仰</th><th>姿态跟踪 横滚 / 俯仰</th><th>高度跟踪</th></tr>
+        <tr><td>{hv.get("seconds")} s（姿态 &lt;5°、几乎没平移）</td>
+        <td>{_cell("rate_roll_rms", "{:.2f}")} / {_cell("rate_pitch_rms", "{:.2f}")} deg/s</td>
+        <td>{_cell("att_roll_rms", "{:.2f}")} / {_cell("att_pitch_rms", "{:.2f}")}°</td>
+        <td>{_cell("alt_err_rms", "{:.3f}")} m</td></tr></table>
+        <p class="foot" style="margin-top:8px">判据：速率环 RMS &lt; 5 deg/s、姿态跟踪 &lt; 2°、高度误差 &lt; 0.1 m；
+        三项都过 = 静悬不需要动速率环增益。只有“静悬”这一段的数（摇杆回中、几乎没平移），<b>不是整段</b>——整段会被打杆机动拉高。</p></div>''')
+
+    ga = s.get('gain_analysis')
+    if ga:
+        axes = ga.get('axes') or {}
+        if axes or ga.get('gate_fail'):
+            rows = ''
+            for ax, lab in (('roll', '横滚'), ('pitch', '俯仰')):
+                v = axes.get(ax)
+                if not v:
+                    continue
+                cur, des = v.get('cur') or {}, v.get('design') or {}
+                verdict = {'hold': '保持（现值达标）', 'suggest': '建议调整（见上表）',
+                           'infeasible': '找不到可行增益，先查延迟/滤波/机架'}.get(v.get('verdict'), v.get('skip', '—'))
+                rows += (f'<tr><td>{lab}</td><td>K={v.get("K"):.0f} rad/s²·unit，τ={v.get("tau_ms"):.0f} ms，'
+                         f'R²={v.get("r2"):.3f}，两窗 K 差 {v.get("k_spread")}%</td>'
+                         f'<td>{cur.get("pm")}° / {cur.get("smax")} / {cur.get("over")}% / {cur.get("t90_ms")} ms</td>'
+                         f'<td>{des.get("P")} / {des.get("D")}（PM {des.get("pm")}°，过冲 {des.get("over")}%）</td>'
+                         f'<td>{verdict}</td></tr>')
+            gate = ''
+            if ga.get('gate_fail'):
+                gate = ('<p style="margin:8px 0 0;font-size:13px;color:#c62828">结构性门槛没过，本轮不给增益数值：'
+                        + _esc('；'.join(ga['gate_fail'])) + '</p>')
+            if ga.get('soft'):
+                gate += ('<p style="margin:8px 0 0;font-size:13px;color:#ef6c00">静悬指标超线（正是要治的症状）：'
+                         + _esc('；'.join(ga['soft'])) + '；仍按下面的辨识给单步候选，把握降一档</p>')
+            jk = ga.get('jerk') or {}
+            jrow = ''
+            if jk and jk.get('slew_med'):
+                vd = {'lower': '偏高（回杆跳），建议降', 'raise': '偏低（刹车迟），建议升',
+                      'ok': '合适'}.get(jk.get('verdict'), '—')
+                jrow = (f'<tr><td>MPC_JERK_MAX</td>'
+                        f'<td>回杆推力斜率中位 {jk["slew_med"]} /s（p95 {jk["slew_p95"]}，{jk["n"]} 次），'
+                        f'理论 jerk×hover/g = {jk["expected"]} /s（hover={jk["hover"]}，{_esc(jk.get("hover_src", ""))}）</td>'
+                        f'<td>松杆→开始减速 {jk["brake_onset"] if jk.get("brake_onset") is not None else "—"} s'
+                        f'（判据 ≤0.4 s）</td><td>判据：推力斜率 ≤2 /s</td><td>{vd}</td></tr>')
+            html.append(f'''<details class="card"><summary>速率环增益校核（技术版：辨识模型 → 算增益 → 校核）</summary>
+            <table><tr><th>轴</th><th>辨识（闭环仿真拟合）</th><th>现值：PM / Smax / 阶跃过冲 / t90</th>
+            <th>模型最优：P / D</th><th>结论</th></tr>{rows}{jrow}</table>
+            {gate}
+            <p class="foot" style="margin-top:10px">辨识：把日志里的速率指令喂回「PX4 速率环控制律 + 被控对象 K/(s(1+τs))」
+            闭环仿真，拟合 K、τ（最多 3 段独立窗口，跳过电机饱和段，K 极差 &gt;25% 判不稳定不出数值）。设计：在相位裕度 ≥55°、
+            灵敏度峰 ≤1.4、阶跃超调 ≤5% 三条约束下取 ITAE 最小的 P/I/D（D 项滤波取 IMU_DGYRO_CUTOFF），
+            单步最多走 10%。第三方校核：有 autotune 记录时比 kc，差 &gt;30% 不出数值。
+            MPC_JERK_MAX 一行：油门回杆 0.4 s 窗内推力设定的最大变化率 vs 理论值 jerk×hover/g（实测接近理论 = 是 jerk 限幅在放行），
+            以及松杆后水平加速度设定由正转负的延迟（jerk 压住加速度翻转的时长）。
+            模型只代表本日志辨识出的那一段工况，改完必须复飞用同样动作对比。</p></details>''')
+
     if ch.get('vibe'):
         v = ch['vibe']
         x, zz = _dec(v['t'], v['z']); _, zx = _dec(v['t'], v['x']); _, zy = _dec(v['t'], v['y'])
-        chart = svgplot.line_chart([
-            dict(label='VibeZ', x=x, y=zz, color='#c62828', width=1.5),
-            dict(label='VibeY', x=x, y=zy, color='#2e7d32', width=1.0),
-            dict(label='VibeX', x=x, y=zx, color='#1565c0', width=1.0),
-        ], title='振动幅值（IMU0，10 Hz 采样）', ylabel='m/s²',
-            hlines=(data['thresholds']['vibe_warn'], data['thresholds']['vibe_fail']), ylim=(0, 120))
+        if s.get('flavor') == 'px4':
+            chart = svgplot.line_chart([
+                dict(label='accel_vibration_metric', x=x, y=zz, color='#c62828', width=1.5),
+            ], title='加速度计振动指标（PX4 vehicle_imu_status，1 Hz 采样）', ylabel='m/s²',
+                hlines=(data['thresholds']['vibe_warn'], data['thresholds']['vibe_fail']), ylim=(0, 120))
+        else:
+            chart = svgplot.line_chart([
+                dict(label='VibeZ', x=x, y=zz, color='#c62828', width=1.5),
+                dict(label='VibeY', x=x, y=zy, color='#2e7d32', width=1.0),
+                dict(label='VibeX', x=x, y=zx, color='#1565c0', width=1.0),
+            ], title='振动幅值（IMU0，10 Hz 采样）', ylabel='m/s²',
+                hlines=(data['thresholds']['vibe_warn'], data['thresholds']['vibe_fail']), ylim=(0, 120))
         rows = ''.join(f'<tr><td>{w["t0"]:.0f}–{w["t1"]:.0f} s</td><td>{w["z_p95"]:.1f}</td>'
                        f'<td>{w["z_max"]:.1f}</td><td>{w["clip"]}</td></tr>' for w in s['vibration']['worst_windows'])
         html.append(f'''<div class="card"><h2>振动</h2>{chart}
@@ -247,10 +325,14 @@ def render(data):
     dl = s.get('delay') or {}
     dl_rows = [(k, v) for k, v in dl.items() if v.get('usable')]
     if dl_rows:
+        def _fltt_cell(v):
+            if not v.get('fltt_hz'):
+                return '—（无 FLTT）'
+            return f'{v["fltt_ms"]:.0f} ms（FLTT {v["fltt_hz"]:.0f} Hz）'
         rows = ''.join(
             f'<tr><td>{"横滚" if k == "roll" else "俯仰"}</td><td>{v["delay_ms"]:.0f} ms</td>'
             f'<td>{v["lag_2hz"]:.1f}°</td><td>{v["coherence"]}</td>'
-            f'<td>{v["fltt_ms"]:.0f} ms（FLTT {v["fltt_hz"]:.0f} Hz）</td>'
+            f'<td>{_fltt_cell(v)}</td>'
             f'<td>{v["residual_ms"]:.0f} ms</td></tr>' for k, v in dl_rows)
         html.append(f'''<div class="card"><h2>环路延迟</h2>
         <table><tr><th>轴</th><th>等效延迟</th><th>2 Hz 相位滞后</th><th>相干度</th><th>其中滤波</th><th>其余</th></tr>{rows}</table>
@@ -342,14 +424,22 @@ def render(data):
             rows += (f'<tr><td>{_esc(c["pair"])} 陀螺差</td><td>RMS {c["rms"]} deg/s</td>'
                      f'<td>最大 {c["max"]} deg/s</td><td>{"" if c["ok"] else "偏大，查减震/安装"}</td></tr>')
         e = s.get('ekf') or {}
-        if e:
+        if e and e.get('kind') == 'px4_test_ratio':
+            for k, lab, note in (('vel', 'GPS 速度检验比 p95', 'GPS 速度观测是否被接受'),
+                                 ('pos', 'GPS 位置检验比 p95', 'GPS 位置观测是否被接受'),
+                                 ('mag', '磁力计检验比 p95', '罗盘是否被接受'),
+                                 ('hgt', '气压高度检验比 p95', '气压是否被接受')):
+                if f'{k}_p95' in e:
+                    rows += (f'<tr><td>{lab}</td><td>{e[f"{k}_p95"]}</td>'
+                             f'<td>超过 1 的时间占比 {e.get(f"{k}_over1")}%</td><td>{note}</td></tr>')
+        elif e:
             rows += f'<tr><td>速度新息 p95</td><td>{e.get("vel_innov_p95")} σ</td><td>超过 1σ 时间占比 {e.get("vel_innov_over1")}%</td><td>GPS/速度可信度</td></tr>'
             rows += f'<tr><td>磁力计新息 p95</td><td>{e.get("mag_innov_p95")} σ</td><td>超过 1σ 时间占比 {e.get("mag_innov_over1")}%</td><td>罗盘可信度</td></tr>'
             rows += f'<tr><td>姿态误差 errRP p95</td><td>{e.get("errRP_p95")}</td><td>最大 {e.get("errRP_max")}</td><td>日志原值</td></tr>'
         html.append(f'''<div class="card"><h2>传感器与解算健康</h2>
         <table><tr><th>指标</th><th>数值</th><th>补充</th><th>含义</th></tr>{rows}</table>
         <p style="margin:12px 0 0;font-size:13.5px;color:#37474f">{_esc((s.get("ekf") or {}).get("verdict", ""))}</p>
-        <p class="foot" style="margin-top:4px">新息是"预测与实测的偏差"，以标准差为单位；持续超过 1σ 才说明有问题。</p></div>''')
+        <p class="foot" style="margin-top:4px">{("检验比 = 新息² / 新息方差，PX4 的闸门是 1：超过 1 表示该观测被拒绝；要看的是持续时间占比，偶尔超一下是正常的。" if e.get("kind") == "px4_test_ratio" else "新息是\"预测与实测的偏差\"，以标准差为单位；持续超过 1σ 才说明有问题。")}</p></div>''')
 
     if s.get('power') and s.get('motor'):
         b = s['power']; mo = s['motor']
@@ -374,57 +464,36 @@ def render(data):
         <p class="foot" style="margin-top:8px">悬停油门是用 PWM 反推的：已扣除 MOT_SPIN_MIN/MAX，未计 MOT_THST_EXPO，
         误差约 ±5%。真要精确，改完让飞控在悬停时自己学。</p></div>''')
 
-    sug = {g['param']: g for g in s.get('suggestions', [])}
-    defs = s.get('defaults') or config.DEFAULTS
-    rows = ''
-    for k, v in s['params'].items():
-        dflt = defs.get(k, config.DEFAULTS.get(k))
-        flag = '偏高' if (isinstance(dflt, (int, float)) and dflt > 0 and isinstance(v, (int, float))
-                          and v > dflt * 1.5) else '—'
-        g = sug.get(k)
-        rowcls = ''
-        if g:
-            val = g['suggested']
-            if isinstance(val, str):
-                adv, style, rowcls = val, ' style="color:#78909c"', 'warnp'
-            else:
-                adv, style, rowcls = f'<b>{val:g}</b>', ' style="color:#c62828"', 'need'
-        else:
-            adv, style = '保持', ' style="color:#78909c"'
-            rowcls = 'warnp' if flag == '偏高' else ''
-        rows += (f'<tr class="{rowcls}"><td><code>{_esc(k)}</code></td><td>{v:.4g}</td>'
-                 f'<td>{"%g" % dflt if dflt is not None else "—"}</td><td>{flag}</td>'
-                 f'<td{style}>{adv}</td></tr>')
-        info = config.PARAM_INFO.get(k)
-        if info:
-            rows += f'<tr class="desc"><td colspan="5">{_esc(info)}</td></tr>'
-    html.append(f'''<div class="card"><h2>参数体检</h2>
-    <table><tr><th style="width:190px">参数</th><th style="width:80px">当前</th><th style="width:70px">默认</th>
-    <th style="width:60px">判读</th><th>建议值</th></tr>{rows}</table>
-    <p class="foot" style="margin-top:10px">{_defaults_note(s, m)}；不同机型、桨、重量本就该偏离默认，这里只标“偏离得离谱”的项。
-    灰色小字是参数含义，"建议值"为空即保持不动。</p></div>''')
-
     items = ''.join(
         f'<li><code>{e["t"]:.1f}s</code> [{e["kind"]}] {_esc(e["text"])}'
         + (f'<span class="ev-note">{_esc(e["note"])}</span>' if e.get('note') else '')
         + '</li>' for e in s['events'])
-    html.append(f'''<div class="card"><h2>关键事件</h2>
+    html.append(f'''<details class="card"><summary>关键事件（技术版：模式切换 / 解锁 / 飞控消息）</summary>
     <p class="foot">时间 [类型] 内容，下面灰色小字是这个事件的解释。MSG 是飞控打印的提示，ERR 是内部错误记录，
     MODE 是飞行模式切换。</p>
-    <ul>{items}</ul></div>''')
+    <ul>{items}</ul></details>''')
 
-    html.append('''<div class="card"><h2>下一步采集清单</h2>
-    <ul>
-      <li><b>同一架次做 3 组同幅度横滚阶跃</b>（每次 2–3 s，自稳/定高模式），这是唯一能量出超调和调整时间的办法</li>
-      <li>设置 <code>INS_LOG_BAT_MASK=1</code>（三轴）、<code>INS_LOG_BAT_CNT=1024</code>，复飞 60 s 稳定悬停</li>
-      <li>或 <code>LOG_BITMASK</code> 加 bit0（快速记录），让 IMU 以 400 Hz 落盘</li>
-      <li>把桨径、桨数、全重、电池节数填进元数据，建议才有依据</li>
-    </ul></div>''')
+    if s.get('flavor') == 'px4':
+        html.append('''<div class="card"><h2>下一步采集清单</h2>
+        <ul>
+          <li><b>同一架次做 3 组同幅度横滚阶跃</b>（每次 2–3 s，定点/定高模式），这是唯一能量出超调和调节时间的办法</li>
+          <li>要看高频振动频谱：开 <code>SDLOG_PROFILE</code> 的高率 IMU 位，或看 <code>sensor_gyro_fft</code></li>
+          <li>悬停 60 s 以上再落，<code>hover_thrust_estimate</code> 与静悬指标才准</li>
+          <li>把桨径、桨数、全重、电池节数填进元数据，结论才有依据</li>
+        </ul></div>''')
+    else:
+        html.append('''<div class="card"><h2>下一步采集清单</h2>
+        <ul>
+          <li><b>同一架次做 3 组同幅度横滚阶跃</b>（每次 2–3 s，自稳/定高模式），这是唯一能量出超调和调整时间的办法</li>
+          <li>设置 <code>INS_LOG_BAT_MASK=1</code>（三轴）、<code>INS_LOG_BAT_CNT=1024</code>，复飞 60 s 稳定悬停</li>
+          <li>或 <code>LOG_BITMASK</code> 加 bit0（快速记录），让 IMU 以 400 Hz 落盘</li>
+          <li>把桨径、桨数、全重、电池节数填进元数据，建议才有依据</li>
+        </ul></div>''')
 
     html.append(f'''<div class="card foot">
     <p>SmartTune {config.VERSION} · 本地生成，数据未上传。
     统计区间：全程剔除末尾 {(data['summary'].get('provenance') or {}).get('trim_end', 0)} s，速率环 {data['summary'].get('provenance', {}).get('samples', 0)} 个采样点；
     阈值：振动 {data['thresholds']['vibe_warn']:.0f}/{data['thresholds']['vibe_fail']:.0f} m/s²、IMU ≥ {data['thresholds']['imu_min_hz']:.0f} Hz、D/P ≤ {data['thresholds']['d_over_p']}。方法：Welch PSD（Hanning 窗，50% 重叠）；振动统计取 IMU0；
-    参数默认值取自 ArduCopter 4.6。报告只陈述日志里能看到的证据，不替代人工判断。</p>
+    {('参数默认值取自 PX4 参数定义（~/px4）。' if s.get('flavor') == 'px4' else '参数默认值取自 ArduCopter 4.6。')}报告只陈述日志里能看到的证据，不替代人工判断。</p>
     </div></div></html>''')
     return ''.join(html)

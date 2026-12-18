@@ -1,12 +1,20 @@
 # SmartTune
 
-ArduPilot 日志的**事后分析**工具：把 `.bin` 丢进来，出质量门、振动、速率环、参数体检和结论。
+ArduPilot `.bin` / PX4 `.ulg` 日志的**事后分析**工具：把日志丢进来，出质量门、振动、速率环、参数体检和结论。
+两个独立子命令（0.8.0 起）：
+- `smarttune params <log>` —— **参数体检**（专业版）：逐参数一行（含义/当前/默认/偏离/判定/依据/建议）
+- `smarttune teach <log>`  —— **系统化教学页**：PX4 版按 Flight Review 官方面板顺序（有数据的才画，缺的写覆盖表）+ 参数逐个学 + 本日志相关的调参流程/误判；AP .bin 走通用版
+- `smarttune analyze <log>` 出「参数体检报告」HTML；`summary` 打终端摘要
+
+两种日志走同一个分析引擎；PX4 由 `px4log.py` 适配层换算成同样的消息结构（速率环、姿态、振动、电机、电池、模式都有）。
+PX4 的速率环增益建议由 `px4gain.py` 做：闭环辨识 K/τ → 按 PM≥55°、灵敏度峰≤1.4、超调≤5% 设计 →（有 autotune 记录时）比 kc 校核；
+现值达标就「保持」，不追最优。
 
 设计前提只有一条：**先用数据质量门拦住不该调的日志，再谈 PID。**
 本机上它给出的第一个结论，通常就是"这份日志调不了 PID，先去治振动"。
 
 - 零外部服务：不连飞控、不上传、不写参数
-- 依赖只有 `numpy`（解析器、绘图都是手写的）
+- 依赖只有 `numpy`（`.bin` 解析器、绘图都是手写的）；读 `.ulg` 另需 `pyulog`
 - 输出单文件 HTML，离线可看、可直接打印
 
 ## 安装
@@ -38,6 +46,12 @@ Windows 用 `bin\smarttune.bat`，或 `py -3 -m smarttune`（需先 `pip install
 ## 用法
 
 ```bash
+# 参数体检（终端表；-o 写 HTML）
+smarttune params 日志.ulg
+
+# 系统化教学页（结合当前日志数据）
+smarttune teach 日志.ulg -o teach.html
+
 # 生成 HTML 报告（顺带导出 JSON）
 smarttune analyze "2026-10-30 10-53-19.bin" -o out/report.html --json out/report.json
 
@@ -56,7 +70,10 @@ smarttune doctor "2026-10-30 10-53-19.bin"
 # 参数元数据（官方量程/说明）
 smarttune pmdocs --update
 
-# 解析器自检（需要 pymavlink）
+# PX4 日志同样用法（.ulg 走 px4log 适配层）
+smarttune analyze ~/文档/LOG/PX4固件/log_29_2026-12-17-17-13-34.ulg -o out/px4.html
+
+# 解析器自检（需要 pymavlink，仅 .bin）
 smarttune verify "2026-10-30 10-53-19.bin"
 ```
 

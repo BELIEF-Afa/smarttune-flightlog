@@ -154,7 +154,8 @@ function render(d) {
   }
 
   parts.push(`<div class="foot">
-    <a class="btn-ghost" href="/api/report/${encodeURIComponent(d.report)}" target="_blank">打开完整图文报告 ↗</a>
+    <a class="btn-ghost" href="/api/report/${encodeURIComponent(d.report)}" target="_blank">打开参数体检报告 ↗</a>
+    <button class="btn-ghost" id="openTeach">打开教学页 ↗</button>
     <button class="btn-ghost" id="dlParam">下载参数文件 (.param)</button>
   </div>`);
 
@@ -167,9 +168,31 @@ function render(d) {
       const blob = new Blob([state.lastParam], { type: "text/plain;charset=utf-8" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = (state.selected || "params").replace(/\.bin$/i, "") + ".param";
+      a.download = (state.selected || "params").replace(/\.(bin|ulg)$/i, "") + ".param";
       a.click();
       URL.revokeObjectURL(a.href);
+    };
+  }
+  const tc = $("#openTeach");
+  if (tc) {
+    tc.onclick = async () => {
+      tc.disabled = true;
+      tc.textContent = "生成教学页…";
+      try {
+        const r = await fetch("/api/teach", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ log: state.selected }),
+        });
+        const j = await r.json();
+        if (j.error) throw new Error(j.error);
+        window.open("/api/report/" + encodeURIComponent(j.report), "_blank");
+      } catch (e) {
+        alert("教学页生成失败：" + e.message);
+      } finally {
+        tc.disabled = false;
+        tc.textContent = "打开教学页 ↗";
+      }
     };
   }
   $("#content").scrollTop = 0;

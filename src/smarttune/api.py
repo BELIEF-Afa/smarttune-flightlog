@@ -5,7 +5,7 @@ from . import analyze, history, report
 
 
 def analyze_file(path, aircraft=None, use_history=True, trim_end=5.0, window=10.0, thresh=None):
-    log = analyze.Log(path)
+    log = analyze.open_log(path)
     hist = {'airframes': {}} if not use_history else history.load()
     fp = history.key_for(log, aircraft or None)
     prev = None if not use_history else history.previous(hist, fp)

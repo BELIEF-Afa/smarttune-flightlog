@@ -8,7 +8,7 @@ import sys
 
 import numpy as np
 
-from . import analyze, api, config, history, pmdocs, report, verify
+from . import analyze, api, config, history, paramcheck, pmdocs, report, teach, verify
 
 BOLD, DIM, OFF = '\033[1m', '\033[2m', '\033[0m'
 
@@ -33,13 +33,60 @@ def _thresholds(args):
     return th
 
 
+def _write(path, text):
+    """写文本文件（自动建目录）。"""
+    d = os.path.dirname(os.path.abspath(path))
+    if d:
+        os.makedirs(d, exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text)
+
+
 def _load(args):
     if not os.path.exists(args.log):
         sys.exit(f'找不到文件: {args.log}')
-    log = analyze.Log(args.log)
+    try:
+        log = analyze.open_log(args.log)
+    except ValueError as e:
+        sys.exit(str(e))
     if not log.raw:
-        sys.exit(f'没能从 {args.log} 里解析出任何 DataFlash 记录，确认它是不是 ArduPilot 的 .bin')
+        sys.exit(f'没能从 {args.log} 里解析出任何记录：ArduPilot 的 .bin 或 PX4 的 .ulg 都能读')
     return log
+
+
+
+def cmd_params(args):
+    """参数体检：以参数为主维度，逐参数 判定 + 依据 + 建议。"""
+    log = _load(args)
+    res = api.analyze_file(log.path, aircraft=getattr(args, 'aircraft', None),
+                           use_history=False, trim_end=getattr(args, 'trim_end', 5.0),
+                           thresh=_thresholds(args))
+    s = res['summary']
+    rows = paramcheck.build_rows(s)
+    if args.json:
+        with open(args.json, 'w', encoding='utf-8') as f:
+            json.dump({'params': rows, 'summary': s}, f, ensure_ascii=False, indent=2, default=str)
+    print(f'{_c(args.color, "SmartTune")} {config.VERSION} · 参数体检 · {s["meta"]["file"]}')
+    print(paramcheck.text_table(s, rows))
+    if args.out:
+        _write(args.out, res['html'])
+        print(f'  报告   {os.path.abspath(args.out)}')
+    return 0
+
+
+def cmd_teach(args):
+    """系统化教学页（结合当前日志数据）。"""
+    log = _load(args)
+    s = analyze.collect(log, trim_end=getattr(args, 'trim_end', 5.0), thresh=_thresholds(args))['summary']
+    html = teach.render(s, log)
+    out = args.out or os.path.join('smarttune-out', 'teach_' + os.path.splitext(os.path.basename(args.log))[0] + '.html')
+    _write(out, html)
+    print(f'{_c(args.color, "SmartTune")} {config.VERSION} · 教学页 · {s["meta"]["file"]}')
+    print(f'  报告   {os.path.abspath(out)}')
+    print('  内容   1 用法 / 2 控制层级 / 3 时间轴模式 / 4 波形(按 Flight Review 官方面板顺序，'
+          '只用本日志有数据的) / 5 参数逐个 / 6 调参流程(本日志相关) / 7 常见误判(本日志出现过的) /'
+          ' 8 当前日志诊断 / 9 小词典')
+    return 0
 
 
 def cmd_analyze(args):
@@ -49,12 +96,9 @@ def cmd_analyze(args):
                            window=args.window, thresh=_thresholds(args))
     data = {'summary': res['summary']}
     out = args.out or _default_out(args.log)
-    os.makedirs(os.path.dirname(os.path.abspath(out)) or '.', exist_ok=True)
-    with open(out, 'w', encoding='utf-8') as f:
-        f.write(res['html'])
+    _write(out, res['html'])
     param_path = os.path.splitext(out)[0] + '.param'
-    with open(param_path, 'w', encoding='utf-8') as f:
-        f.write(res['param'])
+    _write(param_path, res['param'])
     if args.json:
         with open(args.json, 'w', encoding='utf-8') as f:
             json.dump(data['summary'], f, ensure_ascii=False, indent=2)
@@ -79,10 +123,20 @@ def cmd_summary(args):
         return 0
     m = s['meta']
     print(f'{_c(args.color, "SmartTune")} {config.VERSION}  ·  {m["file"]}')
-    print(f'  固件 {m["firmware"]}   飞控 {m["board"]}   机型 {m["frame"]}')
+    print(f'  固件 {m["firmware"]}{"（PX4 ULog 适配层）" if s.get("flavor") == "px4" else ""}'
+          f'   飞控 {m["board"]}   机型 {m["frame"]}')
     print(f'  时长 {m["duration"]:.0f} s（上电后 {m["boot_offset"]:.0f} s 起）   IMU {m["imu_hz"]:.0f} Hz   '
           f'{m["records"]} 条记录 / {m["message_types"]} 种消息')
     print(f'  判定 {_c(args.color, s["verdict"])}')
+    try:
+        rows = paramcheck.build_rows(s)
+        print('\n参数体检  ' + paramcheck.summary_line(rows))
+        act = [r for r in rows if r['status'] == 'adjust']
+        for r in act:
+            print(f'  → {r["name"]}: {paramcheck._fmt(r["current"])} → {r["suggested"]}'
+                  f'   {r["meaning"][:50]}')
+    except Exception:                                   # noqa: BLE001
+        pass
     print('\n质量门')
     for c in s['checks']:
         print(f'  [{c["level"]:4s}] {c["name"]:10s} {c["detail"]}')
@@ -92,7 +146,43 @@ def cmd_summary(args):
               f'max {v["max"][0]:.0f}/{v["max"][1]:.0f}/{v["max"][2]:.0f}   削顶 {v["clip"]}')
     if s['rate']:
         r = s['rate']
-        print(f'速率环 RMS Roll {r["roll_rms"]:.2f} / Pitch {r["pitch_rms"]:.2f} deg/s（{r["fs"]:.0f} Hz）')
+        print(f'速率环 RMS Roll {r["roll_rms"]:.2f} / Pitch {r["pitch_rms"]:.2f} deg/s（{r["fs"]:.0f} Hz，全段）')
+    hv = s.get('hover')
+    if hv:
+        print(f'静悬段  {hv["seconds"]} s：速率环 RMS Roll {hv["rate_roll_rms"]:.2f} / Pitch {hv["rate_pitch_rms"]:.2f} deg/s'
+              f'，姿态跟踪 {hv.get("att_roll_rms", 0):.2f}/{hv.get("att_pitch_rms", 0):.2f}°'
+              + (f'，高度跟踪 {hv["alt_err_rms"]:.3f} m' if hv.get('alt_err_rms') is not None else ''))
+    ga = s.get('gain_analysis')
+    if ga:
+        ex = ga.get('extra') or {}
+        if ex.get('tilt_max') is not None:
+            print(f'倾角   最大 {ex.get("tilt_max")}°（手动上限 {ex.get("tilt_limit_man")}° / 自动 {ex.get("tilt_limit_air")}°）；'
+                  f'所需推力 {ex.get("tilt_need_max")}，上限余量 {ex.get("tilt_margin_pct")}%'
+                  + (f'；偏航滞后 {ex.get("yaw_lag_ms"):.0f} ms，跟随误差 {ex.get("yaw_err_rms")} deg/s' if ex.get('yaw_lag_ms') is not None else ''))
+        jk = ga.get('jerk') or {}
+        if jk.get('slew_med') is not None:
+            jr = jk.get('verdict')
+            jv = {'lower': '偏高（回杆跳）→ 建议降 MPC_JERK_MAX', 'raise': '偏低（刹车迟）→ 建议升 MPC_JERK_MAX',
+                  'ok': '合适'}.get(jr, '—')
+            print(f'JERK 校核  回杆推力斜率中位 {jk["slew_med"]:.2f} /s（理论 {jk["expected"]:.2f} /s，n={jk["n"]}）'
+                  + (f'，松杆→减速 {jk["brake_onset"]:.2f} s' if jk.get('brake_onset') is not None else '')
+                  + f' → {jv}')
+        if ga.get('gate_fail'):
+            print('增益校核  门槛未过（不动增益）：' + '；'.join(ga['gate_fail']))
+        if ga.get('soft'):
+            print('增益校核  静悬指标超线（仍给一步建议）：' + '；'.join(ga['soft']))
+        for ax, lab in (('roll', 'Roll'), ('pitch', 'Pitch')):
+            v = (ga.get('axes') or {}).get(ax)
+            if not v:
+                continue
+            if not v.get('cur'):
+                print(f'  {lab:5s} ' + str(v.get('skip') or v.get('error') or '—'))
+                continue
+            c, d = v['cur'], v.get('design') or {}
+            vd = {'hold': '保持', 'suggest': '建议调整', 'infeasible': '无可行增益'}.get(v.get('verdict'), v.get('skip', '—'))
+            print(f'  {lab:5s} K={v["K"]:.0f} τ={v["tau_ms"]:.0f} ms R²={v["r2"]:.2f} '
+                  f'K差{v["k_spread"]:.0f}% | 现值 PM {c["pm"]:.0f}° Smax {c["smax"]:.2f} 过冲 {c["over"]:.1f}% '
+                  f't90 {c["t90_ms"]:.0f} ms | 模型最优 P={d.get("P")} D={d.get("D")} → {vd}')
     if s.get('delay'):
         d = s['delay']
         parts = [f'{"Roll" if k == "roll" else "Pitch"} {v["delay_ms"]:.0f} ms'
@@ -234,17 +324,25 @@ def cmd_inspect(args):
 
 
 def cmd_batch(args):
-    pattern = os.path.join(args.dir, '**', '*.bin') if args.recursive else os.path.join(args.dir, '*.bin')
-    files = sorted(glob.glob(pattern, recursive=args.recursive))
+    files = []
+    for ext in ('bin', 'ulg'):
+        pattern = (os.path.join(args.dir, '**', f'*.{ext}') if args.recursive
+                   else os.path.join(args.dir, f'*.{ext}'))
+        files += glob.glob(pattern, recursive=args.recursive)
+    files = sorted(files)
     if not files:
-        sys.exit(f'{args.dir} 下没有 .bin')
+        sys.exit(f'{args.dir} 下没有 .bin / .ulg')
     outdir = args.outdir or 'smarttune-out'
     os.makedirs(outdir, exist_ok=True)
     rc = 0
     for path in files:
-        log = analyze.Log(path)
+        try:
+            log = analyze.open_log(path)
+        except ValueError as e:
+            print(f'跳过（{e}）: {path}')
+            continue
         if not log.raw:
-            print(f'跳过（不是 DataFlash 日志）: {path}')
+            print(f'跳过（解析不出记录）: {path}')
             continue
         data = analyze.collect(log, thresh=_thresholds(args))
         out = os.path.join(outdir, os.path.splitext(os.path.basename(path))[0] + '.html')
@@ -266,7 +364,7 @@ def cmd_doctor(args):
         print('  ! Python 版本过低，需要 3.8+')
         ok = False
     if args.log:
-        log = analyze.Log(args.log)
+        log = analyze.open_log(args.log)
         print(f'日志    {args.log}: {len(log.raw)} 条记录，{len(log.parm)} 个参数，'
               f'{len(log.by)} 种消息')
         if not log.raw:
@@ -277,13 +375,13 @@ def cmd_doctor(args):
 
 
 def build_parser():
-    p = argparse.ArgumentParser(prog='smarttune', description='SmartTune · ArduPilot 日志离线分析')
+    p = argparse.ArgumentParser(prog='smarttune', description='SmartTune · ArduPilot .bin / PX4 .ulg 日志离线分析')
     p.add_argument('--version', action='version', version=f'smarttune {config.VERSION}')
     p.add_argument('--no-color', dest='color', action='store_false', default=None, help='关闭彩色输出')
     sub = p.add_subparsers(dest='cmd')
 
     def add_common(sp):
-        sp.add_argument('log', help='ArduPilot .bin 日志')
+        sp.add_argument('log', help='飞行日志：ArduPilot .bin 或 PX4 .ulg')
         sp.add_argument('--no-color', dest='color', action='store_false', default=None)
 
     a = sub.add_parser('analyze', help='生成 HTML 报告')
@@ -299,6 +397,19 @@ def build_parser():
     a.add_argument('--history', help='指定飞行记录文件路径')
     a.add_argument('--aircraft', metavar='ID', help='这架飞机的编号（每架一列，不填则按硬件自动归类）')
     a.set_defaults(func=cmd_analyze)
+
+    pa = sub.add_parser('params', help='参数体检（专业版）：逐参数 判定 / 依据 / 建议')
+    add_common(pa)
+    pa.add_argument('-o', '--out', help='同时写出参数体检 HTML 报告')
+    pa.add_argument('--json', help='同时导出 JSON（参数体检行 + 摘要）')
+    pa.add_argument('--trim-end', type=float, default=5.0)
+    pa.set_defaults(func=cmd_params)
+
+    t = sub.add_parser('teach', help='系统化教学页（结合当前日志数据）')
+    add_common(t)
+    t.add_argument('-o', '--out', help='输出 HTML 路径（默认 smarttune-out/teach_<日志名>.html）')
+    t.add_argument('--trim-end', type=float, default=5.0)
+    t.set_defaults(func=cmd_teach)
 
     s = sub.add_parser('summary', help='终端摘要')
     add_common(s)

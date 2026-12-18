@@ -9,7 +9,10 @@ from . import paramcheck
 
 
 METRIC_INFO = {
-    'vibe_p95': ('振动 p95（m/s²）', 'Z 轴振动幅值的 95 分位数。小于 30 正常，30–60 偏高，大于 60 严重。'),
+    'vibe_p95': ('振动 p95（m/s²）',
+                 'ArduPilot：VIBE 的 95 分位数，<30 正常、30–60 偏高、>60 严重。'
+                 'PX4：accel_vibration_metric（加速度高频幅值，标量）里最差那颗 IMU 的 95 分位数，'
+                 '官方 Flight Review 画的是绿 <4.905、橙 4.905–9.81、红 >9.81 m/s²。两个量单位不同，不能混用。'),
     'vibe_clip': ('削顶次数', '加速度计饱和的次数。一次落地冲击就能顶得很高，所以要看"有削顶的采样点占比"。'),
     'rate_roll_rms': ('横滚跟随误差（deg/s）', '实际横滚角速率和期望值的均方根差，越小越好；大于 5 要留意。'),
     'motor_spread': ('电机输出极差（μs）', '悬停段各电机输出的最大差值，越大说明某个电机或桨更吃力。'),
@@ -214,12 +217,12 @@ def render(data):
             return '—' if v is None else fmt.format(v)
         html.append(f'''<div class="card"><h2>静悬段指标</h2>
         <table><tr><th>时段</th><th>速率环 RMS 横滚 / 俯仰</th><th>姿态跟踪 横滚 / 俯仰</th><th>高度跟踪</th></tr>
-        <tr><td>{hv.get("seconds")} s（姿态 &lt;5°、几乎没平移）</td>
+        <tr><td>{hv.get("seconds")} s（姿态 &lt;10°、摇杆回中 ±0.1、|角速度指令| &lt;15 °/s）</td>
         <td>{_cell("rate_roll_rms", "{:.2f}")} / {_cell("rate_pitch_rms", "{:.2f}")} deg/s</td>
         <td>{_cell("att_roll_rms", "{:.2f}")} / {_cell("att_pitch_rms", "{:.2f}")}°</td>
         <td>{_cell("alt_err_rms", "{:.3f}")} m</td></tr></table>
         <p class="foot" style="margin-top:8px">判据：速率环 RMS &lt; 5 deg/s、姿态跟踪 &lt; 2°、高度误差 &lt; 0.1 m；
-        三项都过 = 静悬不需要动速率环增益。只有“静悬”这一段的数（摇杆回中、几乎没平移），<b>不是整段</b>——整段会被打杆机动拉高。</p></div>''')
+        三项都过 = 静悬不需要动速率环增益。只有“静悬”这一段的数（姿态 &lt;10°、摇杆回中 ±0.1、角速度指令 &lt;15 °/s；高度误差另用速度 &lt;0.1 m/s 的采样），<b>不是整段</b>——整段会被打杆机动拉高。</p></div>''')
 
     ga = s.get('gain_analysis')
     if ga:
@@ -271,10 +274,13 @@ def render(data):
         v = ch['vibe']
         x, zz = _dec(v['t'], v['z']); _, zx = _dec(v['t'], v['x']); _, zy = _dec(v['t'], v['y'])
         if s.get('flavor') == 'px4':
+            _inst = (s.get('vibration') or {}).get('inst', 0)
+            _top = float(np.nanmax(zz)) if len(zz) else 0.0
+            _hi = max(4 * data['thresholds']['vibe_fail'], _top * 1.15)
             chart = svgplot.line_chart([
-                dict(label='accel_vibration_metric', x=x, y=zz, color='#c62828', width=1.5),
-            ], title='加速度计振动指标（PX4 vehicle_imu_status，1 Hz 采样）', ylabel='m/s²',
-                hlines=(data['thresholds']['vibe_warn'], data['thresholds']['vibe_fail']), ylim=(0, 120))
+                dict(label=f'accel_vibration_metric（最差 IMU{_inst}）', x=x, y=zz, color='#c62828', width=1.5),
+            ], title='加速度计振动指标（PX4 vehicle_imu_status，1 Hz 采样，三颗 IMU 里最差那颗）', ylabel='m/s²',
+                hlines=(data['thresholds']['vibe_warn'], data['thresholds']['vibe_fail']), ylim=(0, _hi))
         else:
             chart = svgplot.line_chart([
                 dict(label='VibeZ', x=x, y=zz, color='#c62828', width=1.5),
@@ -493,7 +499,7 @@ def render(data):
     html.append(f'''<div class="card foot">
     <p>SmartTune {config.VERSION} · 本地生成，数据未上传。
     统计区间：全程剔除末尾 {(data['summary'].get('provenance') or {}).get('trim_end', 0)} s，速率环 {data['summary'].get('provenance', {}).get('samples', 0)} 个采样点；
-    阈值：振动 {data['thresholds']['vibe_warn']:.0f}/{data['thresholds']['vibe_fail']:.0f} m/s²、IMU ≥ {data['thresholds']['imu_min_hz']:.0f} Hz、D/P ≤ {data['thresholds']['d_over_p']}。方法：Welch PSD（Hanning 窗，50% 重叠）；振动统计取 IMU0；
+    阈值：振动 {data['thresholds']['vibe_warn']:.2f}/{data['thresholds']['vibe_fail']:.2f} m/s²、IMU ≥ {data['thresholds']['imu_min_hz']:.0f} Hz、D/P ≤ {data['thresholds']['d_over_p']}。方法：Welch PSD（Hanning 窗，50% 重叠）；{'振动统计取三颗 IMU 里最差那颗' if s.get('flavor') == 'px4' else '振动统计取 IMU0'}；
     {('参数默认值取自 PX4 参数定义（~/px4）。' if s.get('flavor') == 'px4' else '参数默认值取自 ArduCopter 4.6。')}报告只陈述日志里能看到的证据，不替代人工判断。</p>
     </div></div></html>''')
     return ''.join(html)

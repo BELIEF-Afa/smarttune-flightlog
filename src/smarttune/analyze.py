@@ -79,7 +79,28 @@ def vibration(log):
     return out
 
 
-def vibration_windows(log, inst=0, win=10.0):
+def vib_worst(vib):
+    """振动最差的那颗 IMU（按 VibeZ p95）。
+
+    PX4 的 vehicle_imu_status.accel_vibration_metric 是标量、每颗 IMU 各一条
+    （VIBE.I = IMU 序号）；ArduPilot 只有 IMU0 一条。全报告统一拿最差那颗说话。
+    """
+    if not vib:
+        return None
+    return max(vib.values(), key=lambda d: d['p95'][2])
+
+
+def vib_inst(vib):
+    """最差那颗 IMU 的序号（取不到返回 0）。"""
+    if not vib:
+        return 0
+    return max(vib, key=lambda k: vib[k]['p95'][2])
+
+
+def vibration_windows(log, inst=None, win=10.0):
+    """按时间桶统计振动峰值（inst=None → 自动取最差那颗 IMU）"""
+    if inst is None:
+        inst = vib_inst(vibration(log))
     rows = [r for r in log.by.get('VIBE', []) if int(r[1]) == inst]
     if not rows:
         return []
@@ -107,6 +128,44 @@ def imu_rate(log, inst=0):
     t = np.array([r[0] for r in rows], dtype=float) / 1e6
     dur = t[-1] - t[0]
     return (len(t) - 1) / dur if dur > 0 else 0.0
+
+
+def imu_regularity(log, inst=0, seg=60.0):
+    """记录间隔的规整度：总点数/总时长算出来的「平均采样率」会掩盖中途掉速。
+
+    返回 None 或 dict(p50_ms, p95_ms, max_ms, seg_med_hz, seg_min_hz, seg_min_at, drop)。
+    drop=True 表示有分段采样率低于全程中位的 70%，或相邻间隔 p95 > 2×中位。
+    """
+    rows = [r for r in log.by.get('IMU', []) if int(r[1]) == inst]
+    if len(rows) < 30:
+        return None
+    t = np.array([r[0] for r in rows], dtype=float) / 1e6
+    d = np.diff(t)
+    ok = d > 0
+    if int(ok.sum()) < 20:
+        return None
+    dt = d[ok]
+    tt = t[:-1][ok]
+    p50 = float(np.median(dt))
+    p95 = float(np.percentile(dt, 95))
+    t0 = t[0]
+    rates = []
+    for k in range(int((t[-1] - t0) // seg) + 1):
+        m = (tt >= t0 + k * seg) & (tt < t0 + (k + 1) * seg)
+        if m.sum() >= 50:
+            rates.append((k * seg, float(1.0 / np.mean(dt[m]))))
+    if not rates:
+        return None
+    med = float(np.median([r for _, r in rates]))
+    lo = min(rates, key=lambda x: x[1])
+    hi = max(rates, key=lambda x: x[1])
+    # 掉速判据：最低分段比最高分段低 20% 以上（平均采样率会被前面正常那段拉高，看不出来），
+    # 或相邻间隔 p95 > 1.5×中位
+    drop = (lo[1] < 0.8 * hi[1]) or (p95 > 1.5 * p50)
+    return dict(p50_ms=round(p50 * 1000, 2), p95_ms=round(p95 * 1000, 2),
+                max_ms=round(float(dt.max()) * 1000, 1),
+                seg_med_hz=round(med, 0), seg_min_hz=round(lo[1], 0), seg_min_at=round(lo[0], 0),
+                seg_max_hz=round(hi[1], 0), drop=bool(drop))
 
 
 def psd(sig, fs, max_hz=None):
@@ -761,16 +820,23 @@ def quality_gate(log, vib, mot, imu_hz, th):
     else:
         checks.append(dict(name='IMU 记录率', level='ok', detail=f'{imu_hz:.0f} Hz'))
     if vib:
-        z95 = vib[0]['p95'][2]
-        clip = vib[0]['clip_sum']
-        if z95 > th['vibe_fail']:
-            checks.append(dict(name='振动 Z 轴 p95', level='fail', detail=f'{z95:.1f} m/s²（>{th["vibe_fail"]:.0f} 严重）'))
-        elif z95 > th['vibe_warn']:
-            checks.append(dict(name='振动 Z 轴 p95', level='warn', detail=f'{z95:.1f} m/s²（{th["vibe_warn"]:.0f}–{th["vibe_fail"]:.0f} 偏高）'))
+        px4 = bool(getattr(log, 'is_px4', False))
+        w = vib_worst(vib)
+        inst = vib_inst(vib)
+        z95 = w['p95'][2]
+        nm = f'加速度振动指标 p95（最差 IMU{inst}）' if px4 else '振动 Z 轴 p95'
+        lo, hi = th['vibe_warn'], th['vibe_fail']
+        if z95 > hi:
+            checks.append(dict(name=nm, level='fail',
+                               detail=f'{z95:.1f} m/s²（>{hi:g} 超线；'
+                                      + ('Flight Review 红区' if px4 else '严重') + '）'))
+        elif z95 > lo:
+            checks.append(dict(name=nm, level='warn',
+                               detail=f'{z95:.1f} m/s²（{lo:g}–{hi:g} 偏高）'))
         else:
-            checks.append(dict(name='振动 Z 轴 p95', level='ok', detail=f'{z95:.1f} m/s²'))
-        frac = float(np.mean(vib[0]['clip'] > 0)) if len(vib[0]['clip']) else 0.0
-        mx = int(vib[0]['clip_max'])
+            checks.append(dict(name=nm, level='ok', detail=f'{z95:.1f} m/s²（<{lo:g}）'))
+        frac = float(np.mean(w['clip'] > 0)) if len(w['clip']) else 0.0
+        mx = int(w['clip_max'])
         if frac > 0.05:
             checks.append(dict(name='加速度计削顶', level='fail',
                                detail=f'{frac * 100:.0f}% 的采样点有削顶（最大单次 {mx} 次），'
@@ -868,24 +934,30 @@ def findings_common(log, meta_, vib, att, th, rate=None, delay=None):
     """AP / PX4 共用的结论（振动、削顶、采样率、延迟、跟随、姿态）；措辞按 flavor 分支。"""
     px4 = bool(getattr(log, 'is_px4', False))
     out = []
-    if vib and vib[0]['p95'][2] > th['vibe_warn']:
-        z = vib[0]
+    if vib and vib_worst(vib)['p95'][2] > th['vibe_warn']:
+        z = vib_worst(vib)
+        inst = vib_inst(vib)
         frac = float(np.mean(z['clip'] > 0)) if len(z['clip']) else 0.0
         lvl = 'fail' if (z['p95'][2] > th['vibe_fail'] or frac > 0.05) else 'warn'
-        ev = (f'PX4 accel_vibration_metric p95 {z["p95"][2]:.1f} m/s²、峰值 {z["mx"][2]:.1f} m/s²、'
-              f'加速度计削顶 {z["clip_sum"]} 次' if px4 else
+        ev = (f'accel_vibration_metric p95 {z["p95"][2]:.1f} m/s²、峰值 {z["mx"][2]:.1f} m/s²（三颗 IMU 里'
+              f'最差 IMU{inst}）、加速度计削顶 {z["clip_sum"]} 次；Flight Review 画的两条线是 '
+              f'{th["vibe_px4_warn"]:g}（橙）/ {th["vibe_fail"]:g}（红）m/s²' if px4 else
               f'Z 轴 p95 {z["p95"][2]:.1f} m/s²、峰值 {z["mx"][2]:.0f} m/s²、'
               f'加速度计削顶 {z["clip_sum"]} 次')
-        out.append(dict(level=lvl, title='振动指标偏高，先别动 PID' if px4 else '振动超标，先别动 PID',
+        out.append(dict(level=lvl, title='振动指标偏高（红区），先别动 PID' if px4 else '振动超标，先别动 PID',
                         evidence=ev,
-                        action='桨动平衡、电机轴承、机架螺丝与减震垫逐项排查；振动没压下来之前，'
+                        action=('先看陀螺频谱有没有桨频峰、把陷波开起来（见参数体检的 IMU_GYRO_DNF_EN 行），'
+                                '再查桨动平衡/电机轴承/机架螺丝与减震垫；振动没压下来之前，'
+                                '任何 P/D 调整都只是在噪声上做文章') if px4 else
+                               '桨动平衡、电机轴承、机架螺丝与减震垫逐项排查；振动没压下来之前，'
                                '任何 P/D 调整都只是在噪声上做文章'))
-    if vib and len(vib[0]['clip']):
-        frac = float(np.mean(vib[0]['clip'] > 0))
+    if vib and len(vib_worst(vib)['clip']):
+        w = vib_worst(vib)
+        frac = float(np.mean(w['clip'] > 0))
         if frac > 0.05:
             out.append(dict(level='fail', title='加速度计持续削顶，这段数据不可用',
                             evidence=(f'{100 * frac:.0f}% 的采样点有削顶' if px4 else
-                                      f'{frac * 100:.0f}% 的采样点有削顶，最大单次 {vib[0]["clip_max"]} 次'),
+                                      f'{frac * 100:.0f}% 的采样点有削顶，最大单次 {w["clip_max"]} 次'),
                             action='先确认这段时间是不是撞机或硬着陆；'
                                    '削顶期间算出来的振动、速率都没有参考价值'))
     if meta_['imu_hz'] < th['imu_min_hz']:
@@ -959,14 +1031,20 @@ def collect(log, trim_end=5.0, window=10.0, thresh=None, prev=None):
     th = dict(config.THRESH)
     if thresh:
         th.update(thresh)
+    is_px4 = bool(getattr(log, 'is_px4', False))
+    if is_px4 and not (thresh and ('vibe_warn' in thresh or 'vibe_fail' in thresh)):
+        # PX4 的 accel_vibration_metric 跟 AP 的 VIBE 不是一个量，阈值分开（Flight Review 的绿/橙/红）
+        th['vibe_warn'] = th['vibe_px4_warn']
+        th['vibe_fail'] = th['vibe_px4_fail']
     vib = vibration(log)
     imu_hz = imu_rate(log, 0)
     rate = rate_metrics(log, trim_end=trim_end)
     mot = motor_output(log, th)
+    if is_px4 and mot and mot.get('hover_throttle'):
+        log._hover_meas = mot['hover_throttle']       # px4gain 的 jerk 换算用实测悬停推力
     bat = battery(log)
     att = attitude_extremes(log)
-    wins = vibration_windows(log, 0, window)
-    is_px4 = bool(getattr(log, 'is_px4', False))
+    wins = vibration_windows(log, None, window)
     ev = events(log)
     m = meta(log, ev, imu_hz)
     cov = parse_coverage(log)
@@ -977,6 +1055,8 @@ def collect(log, trim_end=5.0, window=10.0, thresh=None, prev=None):
         docs, pm_version, ranges = {}, '', {}
         audit = px4log.audit(log, th, defs)
         ekf = px4log.ekf_health(log)
+        if ekf is not None:
+            ekf['resets'] = px4log.reset_summary(log)
         dterm = None
     else:
         # 参数默认值/量程：优先用 ArduPilot 官方元数据，没有就用内置表
@@ -1012,6 +1092,31 @@ def collect(log, trim_end=5.0, window=10.0, thresh=None, prev=None):
     for c in (imu_c or []):
         checks.append(dict(name=f'{c["pair"]} 一致性', level='ok' if c['ok'] else 'warn',
                            detail=f'陀螺差 RMS {c["rms"]} deg/s，最大 {c["max"]}'))
+    if getattr(log, 'dropouts', 0):
+        checks.append(dict(name='日志丢包', level='warn',
+                           detail=f'{log.dropouts} 次 dropout：SD 卡写不过来，丢包那一下曲线会断'))
+    if is_px4 and ekf and ekf.get('resets'):
+        rs = ekf['resets']
+        if rs['inflight']:
+            bits = '；'.join(f'{e["t"]} s {e["what"]}（z={e["z"]} m）' for e in rs['events'][:3])
+            checks.append(dict(name='EKF 重置', level='warn',
+                               detail=f'飞行中重置 {rs["inflight"]} 次（共 {rs["total"]} 次含起降）：{bits}'))
+        elif rs['total']:
+            checks.append(dict(name='EKF 重置', level='ok',
+                               detail=f'共 {rs["total"]} 次，全部落在起飞/落地（空中 0 次）'))
+    reg = imu_regularity(log, 0)
+    if reg:
+        if reg['drop']:
+            checks.append(dict(name='采样间隔规整度', level='warn',
+                               detail=f'相邻间隔 p95 {reg["p95_ms"]} ms（中位 {reg["p50_ms"]} ms，最大 '
+                                      f'{reg["max_ms"]} ms）；按 60 s 分段：最高 {reg["seg_max_hz"]:.0f} Hz、'
+                                      f'最低 {reg["seg_min_hz"]:.0f} Hz（{reg["seg_min_at"]:.0f} s 起），'
+                                      f'掉速 {100 * (1 - reg["seg_min_hz"] / max(reg["seg_max_hz"], 1)):.0f}% ——'
+                                      f'平均采样率看不出来，这一段的频谱/延迟可信度要打折'))
+        else:
+            checks.append(dict(name='采样间隔规整度', level='ok',
+                               detail=f'p95 间隔 {reg["p95_ms"]} ms，分段 {reg["seg_min_hz"]:.0f}–'
+                                      f'{reg["seg_max_hz"]:.0f} Hz'))
     delay = delay_analysis(log, rate, th)
     steps = step_response(log, rate, rc_sat_times=sat_t)
     if is_px4:
@@ -1033,7 +1138,8 @@ def collect(log, trim_end=5.0, window=10.0, thresh=None, prev=None):
 
     charts = {}
     if vib:
-        charts['vibe'] = dict(t=vib[0]['t'], x=vib[0]['x'], y=vib[0]['y'], z=vib[0]['z'])
+        vw = vib_worst(vib)
+        charts['vibe'] = dict(t=vw['t'], x=vw['x'], y=vw['y'], z=vw['z'])
     if rate:
         charts['rate'] = dict(t=rate['t'], rdes=rate['rdes'], r=rate['r'], fs=rate['fs'])
     coh = None
@@ -1074,9 +1180,15 @@ def collect(log, trim_end=5.0, window=10.0, thresh=None, prev=None):
                         trim_end=trim_end, window=window,
                         samples=int(len(rate['t'])) if rate else 0),
         vibration=None if not vib else {
-            'p95': [round(v, 2) for v in vib[0]['p95']],
-            'max': [round(v, 2) for v in vib[0]['mx']],
-            'clip': vib[0]['clip_sum'],
+            'p95': [round(v, 2) for v in vib_worst(vib)['p95']],
+            'max': [round(v, 2) for v in vib_worst(vib)['mx']],
+            'clip': vib_worst(vib)['clip_sum'],
+            'inst': vib_inst(vib),
+            'by_imu': {str(k): dict(p95=round(v['p95'][2], 2), mx=round(v['mx'][2], 2))
+                       for k, v in sorted(vib.items())},
+            'frequency': None if not (getattr(log, 'ds', None) or {}).get('gyro_fft')
+            else (log.ds['gyro_fft'] if is_px4 else None),
+            'regularity': reg,
             'worst_windows': [dict(t0=round(w['t0'], 1), t1=round(w['t1'], 1),
                                    z_p95=round(w['z_p95'], 1), z_max=round(w['z_max'], 1), clip=w['clip'])
                               for w in sorted(wins, key=lambda w: -w['z_p95'])[:5]],

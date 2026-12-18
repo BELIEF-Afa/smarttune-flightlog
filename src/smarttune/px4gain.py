@@ -358,8 +358,25 @@ def _events(t, stick, thr_on=0.10, thr_off=0.04, sep=0.8):
     return ev
 
 
+def takeoff_time(log):
+    """第一次落地→起飞的时刻（vehicle_land_detected.landed 1→0）；拿不到返回 None。"""
+    ld = log.ds.get('vehicle_land_detected')
+    if ld is None or 'landed' not in ld or not len(ld.get('timestamp', [])):
+        return None
+    t = np.asarray(ld['timestamp'], float) / 1e6
+    a = np.asarray(ld['landed'], float) > 0.5
+    for i in range(1, len(a)):
+        if a[i - 1] and not a[i]:
+            return float(t[i])
+    return None
+
+
 def throttle_events(log):
-    """油门回中事件：每次给 (时刻 t, 0.4 s 窗内推力设定最大斜率 slew, 推力摆幅 swing)。"""
+    """油门回中事件：每次给 (时刻 t, 0.4 s 窗内推力设定最大斜率 slew, 推力摆幅 swing)。
+
+    统计只收「真在飞」的事件：起飞后 3 s 内的、在落地状态（landed=1）的、推力几乎没动的
+    （摆幅 <0.02）都不算——它们不是「飞行中收油门」的样本，混进来会把中位数和 p95 一起带偏。
+    """
     mcs = log.ds.get('manual_control_setpoint')
     tset = log.ds.get('vehicle_thrust_setpoint')
     if mcs is None or not len(mcs.get('timestamp', [])):
@@ -370,9 +387,17 @@ def throttle_events(log):
         return out
     tt = tset['timestamp'] / 1e6
     tz = tset['xyz[2]']
+    tko = takeoff_time(log)
+    ld = log.ds.get('vehicle_land_detected')
+    tld = np.asarray(ld['timestamp'], float) / 1e6 if ld is not None and 'landed' in ld else None
     for i in _events(t, mcs['throttle']):
-        e = t[i]
-        if e < 2 or e > t[-1] - 1:
+        e = float(t[i])
+        e_rel = e - log.t0 / 1e6
+        if e_rel < 2 or e_rel > (t[-1] - log.t0 / 1e6) - 1:
+            continue
+        if tko is not None and e < tko + 3.0:
+            continue
+        if tld is not None and float(np.interp(e, tld, ld['landed'])) > 0.5:
             continue
         m = (tt >= e - 0.05) & (tt <= e + 0.35)
         if m.sum() < 5:
@@ -381,9 +406,12 @@ def throttle_events(log):
         z = tz[m]
         if w[-1] <= w[0]:
             continue
-        out.append(dict(t=float(e),
+        swing = float(z.max() - z.min())
+        if swing < 0.02:                       # 推力几乎没动（地面待机/误触发），不算样本
+            continue
+        out.append(dict(t=e,
                         slew=float(np.max(np.abs(np.diff(z) / np.diff(w)))),
-                        swing=float(z.max() - z.min())))
+                        swing=swing))
     return out
 
 
@@ -445,6 +473,10 @@ def jerk_metrics(log, hover_thrust=None):
 
 
 def _hover_thr(log):
+    """悬停归一化推力：实测（四路电机 control 均值中位）> EKF hover_thrust_estimate > 参数。"""
+    meas = getattr(log, '_hover_meas', None)
+    if meas:
+        return float(meas), '实测悬停推力（四路电机 control 均值中位）'
     he = log.hover_estimate() if hasattr(log, 'hover_estimate') else None
     if he:
         return float(he), 'EKF hover_thrust_estimate'
@@ -475,24 +507,40 @@ def jerk_suggest(log, hover_thrust=None, slews=None):
         return out, info
     # ① 回杆跳：斜率超判据，且确实顶到 jerk 限（实测 ≥ 0.55×理论）
     if slew > SLEW_LIMIT and slew >= 0.55 * expected:
+        over = slew / SLEW_LIMIT                  # 超判据多少倍
+        optional = over < 1.5                     # 超得不多（<1.5×）→ 只算「可选」，不抢在振动/滤波前面
         target = J * SLEW_LIMIT / slew
-        target = min(target, J * 0.5)               # 单步最多降一半
-        new_j = int(max(5, round(target / 5.0) * 5))
-        if new_j >= J:
-            new_j = int(max(5, J - 5))
+        if optional:
+            # 可选档走半步：只按比例回到判据线，不额外砍一半
+            new_j = int(max(5, round(target / 5.0) * 5))
+            if new_j >= J:
+                new_j = int(max(5, J - 5))
+        else:
+            target = min(target, J * 0.5)         # 单步最多降一半
+            new_j = int(max(5, round(target / 5.0) * 5))
+            if new_j >= J:
+                new_j = int(max(5, J - 5))
         info['verdict'] = 'lower'
-        evid = (f'油门回中 {jm["n"]} 次，回杆 0.4 s 窗内推力设定最大变化率中位 {slew:.2f} /s、p95 '
-                f'{jm["slew_p95"]:.2f} /s；理论 jerk×hover/g = {J:.0f}×{hov:.2f}/9.81 = {expected:.2f} /s，'
-                f'实测≈理论 → 是 jerk 限幅在放行（同一架机 JERK=15 时实测 1.28 /s，JERK=60 时 3.76 /s；'
-                f'判据 ≤{SLEW_LIMIT:.1f} /s，即 0.2 s 内推力变化不超过悬停推力的 ~70%）。'
+        info['optional'] = bool(optional)
+        evid = (f'油门回中 {jm["n"]} 次（已剔除起飞 3 s 内、落地状态、推力摆幅 <0.02 的事件），'
+                f'回杆 0.4 s 窗内推力设定最大变化率中位 {slew:.2f} /s、p95 {jm["slew_p95"]:.2f} /s；'
+                f'理论 jerk×hover/g = {J:.0f}×{hov:.2f}/9.81 = {expected:.2f} /s'
+                f'（hover 取{hov_src}），实测是理论的 {slew / max(expected, 1e-6):.2f} 倍'
+                f'{"（差值主要是 10 Hz 推力设定的离散量化）" if slew >= 0.8 * expected else ""}。'
+                f'超判据 {over:.2f} 倍——判据 ≤{SLEW_LIMIT:.1f} /s（0.2 s 内推力变化不超过悬停推力的 ~70%）'
+                f'是本工具设的经验线，不是 PX4 规范。'
                 f'回杆一次推力峰峰变化中位 {jm["swing_med"]:.3f}（悬停推力的 {100 * jm["swing_med"] / hov:.0f}%）'
-                f'在 {jm["swing_med"] / max(slew, 1e-6):.2f} s 内走完，手感就是“跳一下”')
+                f'在 {jm["swing_med"] / max(slew, 1e-6):.2f} s 内走完')
         if brake is not None:
-            evid += f'。代价：降到 {new_j} 后松杆→开始减速会从 {brake:.2f} s 回到约 {brake * J / new_j:.2f} s（模型 ∝1/jerk）'
+            evid += f'。代价：降到 {new_j} 后松杆→开始减速会从 {brake:.2f} s 回到约 {brake * J / new_j:.2f} s（按 ∝1/jerk 外推，不是实测）'
+        tail = (f'；可选：嫌回杆顿就 {J:.0f}→{new_j}（竖向推力斜率回到 ~{expected * new_j / J:.1f} /s）。'
+                f'它排在振动/滤波之后，不是这次的首要问题；嫌刹车又变迟滞可回 {J:.0f}'
+                if optional else
+                f'；建议 {J:.0f}→{new_j}（竖向推力斜率回到 ~{expected * new_j / J:.1f} /s，'
+                f'单步不超过一半）。嫌刹车又变迟滞可回 {new_j + 5 if new_j < J else new_j}')
         out.append(dict(param='MPC_JERK_MAX', current=float(J), suggested=new_j,
-                        reason=evid + f'；建议 {J:.0f}→{new_j}（竖向推力斜率回到 ~{expected * new_j / J:.1f} /s，'
-                                      f'单步不超过一半）。嫌刹车又变迟滞可回 {new_j + 5 if new_j < J else new_j}',
-                        confidence='高'))
+                        reason=evid + tail, optional=bool(optional),
+                        confidence='低' if optional else '高'))
     # ② 刹车延迟：开始减速的延迟超判据，且 jerk 偏低
     elif brake is not None and brake > BRAKE_ONSET_LIMIT and slew < 0.8 * SLEW_LIMIT:
         target = J * brake / 0.25                    # 延迟 ∝ 1/jerk，目标 0.25 s
@@ -556,8 +604,9 @@ def suggest(log, hover, rate, delay, th, vib_bad, max_step=0.10):
         out.append(dict(param='MC_REF_FF', current=round(float(ref_ff), 2), suggested=0.35,
                         reason=f'参考模型前馈开到 {ref_ff:.2f}（默认 0，上限 1）：姿态目标的 0.5–2 Hz 抖动被 '
                                f'_omega_correction 当微分放大后 1:1 灌进速率环，静悬时表现为“太硬 + GPS 模式抖”'
-                               f'（同一架机实测 1.0 时静悬陀螺 RMS 16–19 deg/s、位置环 ±0.3 m 0.1 Hz 慢摆；'
-                               f'降到 0.35 后回到 2–4 deg/s）。先降到 0.35 复飞看抖动；还嫌硬再 0.2',
+                               f'（历史日志经验值，非本份日志实测，供参考：同一架机 1.0 时静悬陀螺 RMS '
+                               f'16–19 deg/s、位置环 ±0.3 m 0.1 Hz 慢摆；降到 0.35 后回到 2–4 deg/s）。'
+                               f'先降到 0.35 复飞看抖动；还嫌硬再 0.2',
                         confidence='高'))
 
     td = 1.0 / (2 * np.pi * float(log.parm.get('IMU_DGYRO_CUTOFF', 20.0) or 20.0))

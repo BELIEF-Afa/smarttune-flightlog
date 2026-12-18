@@ -110,6 +110,41 @@ def _runs(ts, flags):
     return out
 
 
+def gyro_fft_summary(u):
+    """sensor_gyro_fft 的峰频 / SNR 汇总。
+
+    PX4 在机做 FFT（IMU_GYRO_FFT_EN=1 才有）才看得到 100 Hz 以上的谐振——日志里的
+    sensor_combined 只有 200 Hz，100 Hz 以上全是混叠，靠它判不出桨频峰。
+    每轴取第 1 个峰（PX4 按 SNR 排序），要求 SNR ≥ 6 dB 才算数。
+    """
+    d = None
+    for x in u.data_list:
+        if x.name == 'sensor_gyro_fft':
+            d = x.data
+            break
+    if not d or not len(d.get('timestamp', [])):
+        return None
+    n = len(d['timestamp'])
+    freqs, snrs = [], []
+    for ax in 'xyz':
+        k, ks = f'peak_frequencies_{ax}[0]', f'peak_snr_{ax}[0]'
+        if k not in d:
+            continue
+        f = np.asarray(d[k], float)
+        sr = np.asarray(d.get(ks, np.ones(n)), float)
+        m = (f > 1.0) & (sr >= 6.0)
+        if m.sum() >= max(5, n // 20):
+            freqs.append(float(np.median(f[m])))
+            snrs.append(float(np.median(sr[m])))
+    if not freqs:
+        return None
+    return dict(n=int(n), axis_hz=[round(x, 1) for x in freqs],
+                hz=round(float(np.median(freqs)), 1),
+                snr_db=round(float(np.median(snrs)), 1),
+                sample_rate_hz=round(float(np.median(np.asarray(d.get('sensor_sample_rate_hz', [0]), float)))),
+                resolution_hz=round(float(np.median(np.asarray(d.get('resolution_hz', [0]), float))), 2))
+
+
 class Log:
     """和 analyze.Log 同样的鸭子接口：by / idx / parm / t / raw / formats / t0 / t1 / duration。"""
 
@@ -197,16 +232,26 @@ class Log:
                      float(ydes[i]), float(y[i])) for i in range(len(t))]
             self._add('RATE', ['TimeUS', 'RDes', 'R', 'PDes', 'P', 'YDes', 'Y'], rows)
 
-        # ---- 振动（vehicle_imu_status，1 Hz；PX4 自己的 accel/gyro_vibration_metric） ----
-        st = _ds(u, 'vehicle_imu_status')
-        if st is not None and len(st['timestamp']):
+        # ---- 振动（vehicle_imu_status，1 Hz，每颗 IMU 一条；accel_vibration_metric 是标量不是三轴） ----
+        rows = []
+        n_imu = 0
+        for inst in range(4):
+            st = _ds(u, 'vehicle_imu_status', inst)
+            if st is None or not len(st.get('timestamp', [])) or 'accel_vibration_metric' not in st:
+                continue
+            n_imu += 1
             t = st['timestamp']
             acc_v = st['accel_vibration_metric']
             clip = sum(st.get(f'accel_clipping[{i}]', np.zeros(len(t))) for i in range(3))
-            rows = [(float(t[i]), 0, float(acc_v[i]), float(acc_v[i]), float(acc_v[i]), float(clip[i]))
-                    for i in range(len(t))]
+            rows += [(float(t[i]), inst, float(acc_v[i]), float(acc_v[i]), float(acc_v[i]), float(clip[i]))
+                     for i in range(len(t))]
+            self.ds.setdefault('imu_status', {})[inst] = st
+        if rows:
             self._add('VIBE', ['TimeUS', 'I', 'VibeX', 'VibeY', 'VibeZ', 'Clip'], rows)
-            self.ds['imu_status'] = st
+            self.n_imu = n_imu
+
+        # ---- 在机 FFT 峰频（sensor_gyro_fft，只在 IMU_GYRO_FFT_EN=1 时写） ----
+        self.ds['gyro_fft'] = gyro_fft_summary(u)
 
         # ---- 电机输出（actuator_motors，10 Hz → 1000–2000 伪 PWM） ----
         mot = _ds(u, 'actuator_motors')
@@ -281,7 +326,7 @@ class Log:
                    'vehicle_local_position_setpoint', 'failsafe_flags',
                    'manual_control_setpoint', 'rate_ctrl_status',
                    'autotune_attitude_control_status', 'vehicle_thrust_setpoint',
-                   'trajectory_setpoint'):
+                   'trajectory_setpoint', 'vehicle_land_detected', 'vehicle_attitude'):
             d = _ds(u, nm)
             if d is not None:
                 self.ds[nm] = d
@@ -378,7 +423,8 @@ def ekf_health(log):
     res = {}
     for name, keys in (('vel', ('gps_hvel[0]', 'gps_hvel[1]')), ('pos', ('gps_hpos[0]', 'gps_hpos[1]')),
                        ('mag', ('mag_field[0]', 'mag_field[1]', 'mag_field[2]')),
-                       ('hgt', ('baro_vpos',)), ('rng', ('rng_vpos',))):
+                       ('hgt', ('baro_vpos',)), ('rng', ('rng_vpos',)),
+                       ('grav', ('gravity[0]', 'gravity[1]', 'gravity[2]'))):
         a = _norm(keys)
         if a is None:
             continue
@@ -396,8 +442,13 @@ def ekf_health(log):
                 res[f'{lab}_on'] = round(float(np.mean(fl[key] > 0.5)) * 100, 0)
     worst = max(res.get(f'{k}_p95', 0) for k in ('vel', 'pos', 'mag', 'hgt'))
     healthy = all(res.get(f'{k}_p95', 0) < 1.0 for k in ('vel', 'pos', 'mag', 'hgt'))
-    if healthy:
+    grav_bad = res.get('grav_p95', 0) >= 1.0 or res.get('grav_over1', 0) > 5
+    if healthy and not grav_bad:
         res['verdict'] = 'EKF 检验比都在 1 以内：GPS/磁力计/气压的观测基本都被接受，没有解算异常的证据'
+    elif healthy and grav_bad:
+        res['verdict'] = (f'GNSS/磁力计/气压的检验比都正常，但加速度计（gravity）检验比 p95 '
+                          f'{res.get("grav_p95")}、{res.get("grav_over1")}% 的时间 >1：'
+                          f'重力观测被拒多与机身振动/加速度噪声有关，先看振动与陷波')
     else:
         bits = []
         if res.get('mag_p95', 0) >= 1.0 or res.get('mag_over1', 0) > 5:
@@ -407,9 +458,50 @@ def ekf_health(log):
             bits.append(f'GPS 检验比 vel {res.get("vel_p95")} / pos {res.get("pos_p95")}')
         if res.get('hgt_p95', 0) >= 1.0 or res.get('rng_p95', 0) >= 1.0:
             bits.append(f'高度检验比 baro {res.get("hgt_p95")} / rng {res.get("rng_p95")}')
+        if grav_bad:
+            bits.append(f'加速度计（gravity）检验比 p95 {res.get("grav_p95")}、'
+                        f'{res.get("grav_over1")}% 的时间 >1（多与振动有关）')
         res['verdict'] = ('有观测的检验比超过 1（>1 = 超过闸门、该观测被拒）：' + '；'.join(bits or [f'最大 {worst}']))
     res['kind'] = 'px4_test_ratio'
     return res
+
+
+def reset_summary(log):
+    """EKF 姿态/位置的重置（vehicle_attitude.quat_reset_counter、vehicle_local_position.*_reset_counter）。
+
+    起飞/落地各重置一次是正常的；已经在天上还重置才值得报（多半是观测跳变、lane switch、
+    高度源切换）。只报空中的那几次，总次数也记下来。
+    """
+    lp = log.ds.get('vehicle_local_position')
+    if lp is None or not len(lp.get('timestamp', [])):
+        return None
+    ld = log.ds.get('vehicle_land_detected')
+    tl = np.asarray(lp['timestamp'], float) / 1e6
+    z = np.asarray(lp.get('z', np.zeros(len(tl))), float)
+    tlo, lo = tl, np.zeros(len(tl))
+    if ld is not None and 'landed' in ld and len(ld['timestamp']):
+        tlo = np.asarray(ld['timestamp'], float) / 1e6
+        lo = np.asarray(ld['landed'], float)
+    out = dict(total=0, inflight=0, events=[])
+    for nm, ds in (('姿态', log.ds.get('vehicle_attitude')), ('位置', lp)):
+        if ds is None or not len(ds.get('timestamp', [])):
+            continue
+        t = np.asarray(ds['timestamp'], float) / 1e6
+        for f in ('quat_reset_counter', 'xy_reset_counter', 'z_reset_counter',
+                  'heading_reset_counter'):
+            if f not in ds:
+                continue
+            v = np.asarray(ds[f]).astype(int)
+            for i in np.where(np.diff(v) != 0)[0]:
+                zz = float(np.interp(t[i], tl, z))
+                landed = float(np.interp(t[i], tlo, lo))
+                out['total'] += 1
+                if landed < 0.5 and zz < -0.5:          # 已经在天上（>0.5 m）还重置
+                    out['inflight'] += 1
+                    out['events'].append(dict(t=round(float(t[i] - log.t0 / 1e6), 1),
+                                              what=f'{nm} {f}', n=int(np.diff(v)[i]),
+                                              z=round(zz, 2)))
+    return out
 
 
 def failsafe_events(log):
@@ -520,10 +612,10 @@ def audit(log, th, defs):
                                 text=f'MC_{ax}RATE_D / MC_{ax}RATE_P = {ratio:.3f}（默认量级 0.020）：'
                                      f'D 相对 P 偏大，会放大高频振动进入电机输出'))
     ff = p.get('MC_REF_FF')
-    if ff and ff > 0.3:
-        out.append(dict(level='info',
+    if ff and ff >= 0.6:
+        out.append(dict(level='warn',
                         text=f'MC_REF_FF = {ff:.2f}（默认 0）：参考模型前馈开得越大，杆量→姿态指令越“硬”，'
-                             f'静悬时对噪声的放大也越大；静悬抖/太硬先降到 0.35 以内（实测 1.0 → 0.35 静悬 RMS 降回 2–4 deg/s）'))
+                             f'静悬时对噪声的放大也越大；≥0.6 建议降到 0.35 复飞（<0.6 视为安全范围，不再提示）'))
     alt = p.get('MPC_ALT_MODE'); ref = p.get('EKF2_HGT_REF')
     if alt is not None and ref is not None and int(alt) == 2 and int(ref) == 1:
         out.append(dict(level='info',
@@ -537,14 +629,32 @@ def audit(log, th, defs):
 
 
 def suggestions(log, th, vib, mot, att, rate, prev=None, defs=None, ranges=None, pm_version='', delay=None):
+    from .analyze import vib_worst, vib_inst
     p = log.parm
     out = []
-    vib_bad = bool(vib) and (vib[0]['p95'][2] > th['vibe_warn'] or vib[0]['clip_sum'] > 0)
+    vw = vib_worst(vib)
+    vib_bad = bool(vw) and (vw['p95'][2] > th['vibe_warn'] or vw['clip_sum'] > 0)
 
     if vib_bad:
         out.append(dict(param='（所有 PID 增益）', current='—', suggested='暂不改',
-                        reason=f'振动指标 p95 {vib[0]["p95"][2]:.1f} m/s²、削顶 {vib[0]["clip_sum"]} 次；'
-                               f'先把桨、电机、减震处理好再谈增益', confidence='高'))
+                        reason=f'振动指标 p95 {vw["p95"][2]:.1f} m/s²（最差 IMU{vib_inst(vib)}，'
+                               f'阈值 {th["vibe_warn"]:g}）、削顶 {vw["clip_sum"]} 次；'
+                               f'先把陷波/桨/电机/减震处理好再谈增益', confidence='高'))
+    # 陀螺陷波：在机 FFT 看到峰，但陷波关着 → 这是治振动最直接的一格
+    gfft = log.ds.get('gyro_fft')
+    if gfft and gfft.get('hz') and p.get('IMU_GYRO_DNF_EN', 0) is not None \
+            and int(p.get('IMU_GYRO_DNF_EN', 0)) == 0 and not p.get('IMU_GYRO_NF0_FRQ', 0):
+        out.append(dict(param='IMU_GYRO_DNF_EN', current=float(p.get('IMU_GYRO_DNF_EN', 0)), suggested=2,
+                        reason=f'sensor_gyro_fft（{gfft["n"]} 个采样，采样率 {gfft["sample_rate_hz"]:.0f} Hz）'
+                               f'主峰 {gfft["hz"]:.0f} Hz（各轴 {gfft["axis_hz"]}）、SNR {gfft["snr_db"]:.0f} dB；'
+                               f'而 IMU_GYRO_DNF_EN=0、IMU_GYRO_NF0_FRQ=0 —— 陷波一个都没开，'
+                               f'这根谐振原样进了速率环。建议 0→2（位掩码：bit1=用在机 FFT 找峰；'
+                               f'bit0=ESC 转速，本机 [dshot] No channels configured 用不了）；'
+                               f'不想用动态的话静态陷波 IMU_GYRO_NF0_FRQ={gfft["hz"]:.0f}、NF0_BW=25 也等效，'
+                               f'但动态会跟着桨速走', confidence='高'))
+    # 实测悬停推力（四路电机 control 均值中位）留给 px4gain 的 jerk 换算用
+    if vib is not None and (mot or {}).get('hover_throttle'):
+        log._hover_meas = mot['hover_throttle']
     # 速率环增益校核：辨识 → 模型设计 → （有则）autotune 校核
     sugs, info = gain_check(log, th, vib, rate, delay)
     log._gain_info = info
@@ -574,7 +684,9 @@ def gain_check(log, th, vib, rate, delay=None):
         return log._gain_cache
     from . import px4gain
     hv = hover_metrics(log)
-    vib_bad = bool(vib) and (vib[0]['p95'][2] > th['vibe_warn'] or vib[0]['clip_sum'] > 0)
+    from .analyze import vib_worst
+    vw = vib_worst(vib)
+    vib_bad = bool(vw) and (vw['p95'][2] > th['vibe_warn'] or vw['clip_sum'] > 0)
     sugs, info = px4gain.suggest(log, hv, rate, delay, th, vib_bad)
     try:
         info['extra'] = px4gain.extra_metrics(log, hv)
@@ -597,20 +709,39 @@ def findings(log, meta_, vib, mot, bat, att, audit_, th, rate=None, delay=None, 
         j = p.get('MPC_JERK_MAX')
         hov, _src = _g._hover_thr(log)
         exp = (j or 0) * hov / _g.G_ACC
+        _opt = jm['slew_med'] < 1.5 * _g.SLEW_LIMIT
         if jm['slew_med'] >= 0.55 * exp:
-            out.append(dict(level='warn', title='油门回杆瞬间竖向跳：MPC_JERK_MAX 放行太快',
+            out.append(dict(level=('info' if _opt else 'warn'),
+                            title=('（可选）油门回杆推力斜率略超经验线：MPC_JERK_MAX ' + f'{j:.0f}'
+                                   if _opt else '油门回杆瞬间竖向跳：MPC_JERK_MAX 放行太快'),
                             evidence=f'回杆 0.4 s 窗内推力设定最大变化率中位 {jm["slew_med"]:.2f} /s'
                                      f'（p95 {jm["slew_p95"]:.2f}），理论 jerk×hover/g = '
                                      f'{j:.0f}×{hov:.2f}/9.81 = {exp:.2f} /s；回杆推力峰峰 '
                                      f'{jm["swing_med"]:.2f} 在 {jm["swing_med"] / jm["slew_med"]:.2f} s 内走完'
-                                     + (f'；松杆→开始减速 {jm["brake_onset"]:.2f} s（偏快）' if jm.get('brake_onset') is not None else ''),
-                            action='按建议表把 MPC_JERK_MAX 降下来（它同时管竖向油门和水平刹车）；'
-                                   '降到预算值后松杆刹车会稍慢一点，属正常代价'))
+                                     + (f'；松杆→开始减速 {jm["brake_onset"]:.2f} s（偏快）' if jm.get('brake_onset') is not None else '')
+                                     + '。判据 2.0 /s 是本工具设的经验线，不是 PX4 规范',
+                            action=('可选项：嫌回杆顿再按建议表把 MPC_JERK_MAX 降一档；'
+                                    '它排在振动/陷波之后，不是这次的首要问题' if _opt else
+                                    '按建议表把 MPC_JERK_MAX 降下来（它同时管竖向油门和水平刹车）；'
+                                    '降到预算值后松杆刹车会稍慢一点，属正常代价')))
     elif jm and jm.get('brake_onset') is not None and jm['brake_onset'] > _g.BRAKE_ONSET_LIMIT:
         out.append(dict(level='warn', title='松杆后刹车启动偏迟',
                         evidence=f'水平松杆→开始减速的延迟中位 {jm["brake_onset"]:.2f} s（{jm["n_h"]} 次有效，判据 ≤0.4 s）；'
                                  f'回杆推力斜率仅 {jm["slew_med"]:.2f} /s，MPC_JERK_MAX={p.get("MPC_JERK_MAX", float("nan")):.0f}',
                         action='按建议表把 MPC_JERK_MAX 提一档（单步最多一倍），升完看回杆推力斜率不超过 2 /s'))
+    # 陀螺陷波：在机 FFT 看到谐振峰，但陷波关着
+    gfft = log.ds.get('gyro_fft')
+    if gfft and gfft.get('hz') and int(p.get('IMU_GYRO_DNF_EN', 0) or 0) == 0 \
+            and not p.get('IMU_GYRO_NF0_FRQ', 0):
+        out.append(dict(level='warn', title='陀螺有谐振峰但陷波没开（在机 FFT 实测）',
+                        evidence=f'sensor_gyro_fft 主峰 {gfft["hz"]:.0f} Hz（各轴 {gfft["axis_hz"]}）、'
+                                 f'SNR {gfft["snr_db"]:.0f} dB，{gfft["n"]} 个采样；'
+                                 f'IMU_GYRO_FFT_EN={int(p.get("IMU_GYRO_FFT_EN", 0) or 0)}（在算峰）但 '
+                                 f'IMU_GYRO_DNF_EN={int(p.get("IMU_GYRO_DNF_EN", 0) or 0)}、'
+                                 f'IMU_GYRO_NF0_FRQ={p.get("IMU_GYRO_NF0_FRQ", 0):g} —— 峰没被压',
+                        action=f'把陀螺动态陷波打开：IMU_GYRO_DNF_EN 0→2（bit1=用在机 FFT 找峰）；'
+                               f'或静态陷波 IMU_GYRO_NF0_FRQ={gfft["hz"]:.0f}、IMU_GYRO_NF0_BW=25；'
+                               f'改完复飞看 accel_vibration_metric 与陀螺频谱峰还剩多少'))
     hov = p.get('MPC_THR_HOVER')
     if mot and hov and mot.get('hover_throttle'):
         real = mot['hover_throttle']
@@ -669,8 +800,10 @@ def findings(log, meta_, vib, mot, bat, att, audit_, th, rate=None, delay=None, 
                         evidence=f'{fs["t0"]:.0f}–{fs["t1"]:.0f} s（持续 {fs["t1"] - fs["t0"]:.0f} s）',
                         action='对照这段时间的遥控/电池/定位状态，确认是真实失效还是测试时手动切的'))
     for a in (audit_ or []):
+        if a.get('level') not in ('warn', 'major'):
+            continue                      # 只把要动手的项进结论；提示类留在参数体检表里
         head = a['text'].split('：')[0][:30]
-        out.append(dict(level=('warn' if a.get('level') in ('warn', 'major') else 'info'),
+        out.append(dict(level='warn',
                         title='参数体检：' + head,
                         evidence=a['text'],
                         action='按上表建议处理；这一条来自参数与日志实测的对照，不是通用规则'))

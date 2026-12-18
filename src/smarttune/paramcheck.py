@@ -103,6 +103,10 @@ PX4_MEANING = {
     'MC_AIRMODE': '气动模型（0 多旋翼 / 1 带桨罩）。',
     'IMU_GYRO_CUTOFF': '陀螺总低通截止频率（Hz）。',
     'IMU_DGYRO_CUTOFF': '角加速度（D 项）低通截止频率（Hz），二阶巴特沃斯。',
+    'IMU_GYRO_DNF_EN': '陀螺动态陷波开关（位掩码）：1=用 ESC 转速，2=用在机 FFT 找峰，0=关。',
+    'IMU_GYRO_NF0_FRQ': '陀螺静态陷波中心频率（Hz）：0=关，填测到的谐振频率。',
+    'IMU_GYRO_NF0_BW': '陀螺静态陷波带宽（Hz）：默认 20。',
+    'IMU_GYRO_FFT_EN': '在机陀螺 FFT 开关（默认 1）：开它才有 sensor_gyro_fft 峰频。',
 }
 
 def _px4_rate_rows(s):
@@ -222,8 +226,10 @@ def _px4_pos_rows(s):
     sg = _sug(s, 'MPC_JERK_MAX')
     jv, jd = jk.get('verdict'), params.get('MPC_JERK_MAX')
     if sg is not None:
+        opt = bool(sg.get('optional'))
         out.append(_row('位置与高度环', 'MPC_JERK_MAX', PX4_MEANING['MPC_JERK_MAX'], jd, defs.get('MPC_JERK_MAX'),
-                        'adjust', sg.get('reason', ''), suggested=_fmt(sg.get('suggested')),
+                        'warn' if opt else 'adjust', sg.get('reason', ''),
+                        suggested=('可选 ' if opt else '') + _fmt(sg.get('suggested')) + ('（不是首要问题）' if opt else ''),
                         confidence=sg.get('confidence', ''),
                         fallback=('嫌刹车迟可回 35' if jv == 'lower' else '嫌回杆跳回 25')))
     elif jv == 'ok' and jk.get('slew_med') is not None:
@@ -306,11 +312,22 @@ def _px4_ekf_rows(s):
     if e.get('kind') == 'px4_test_ratio':
         mp = e.get('mag_p95')
         st2 = 'ok' if (mp is not None and mp < 1.0) else 'warn'
+        gv = e.get('grav_p95')
+        st_grav = 'ok' if (gv is None or (gv < 1.0 and (e.get('grav_over1') or 0) <= 5)) else 'warn'
         ev2 = (f'EKF 检验比 p95：GPS vel {e.get("vel_p95")} / pos {e.get("pos_p95")}、'
-               f'磁力计 {mp}（{e.get("mag_over1")}% 时刻 >1）、气压 {e.get("hgt_p95")}；'
+               f'磁力计 {mp}（{e.get("mag_over1")}% 时刻 >1）、气压 {e.get("hgt_p95")}、'
+               f'加速度计(gravity) {gv}（{e.get("grav_over1")}% 时刻 >1）；'
                f'cs_mag_hdg 为 1 的时间占比 {e.get("mag_hdg_on", "—")}%')
+        rs = e.get('resets') or {}
+        if rs.get('total'):
+            ev2 += (f'；EKF 重置共 {rs["total"]} 次，其中飞行中 {rs.get("inflight", 0)} 次'
+                    + ('（' + '、'.join(f'{x["t"]} s {x["what"]}' for x in rs.get('events', [])[:2]) + '）'
+                       if rs.get('inflight') else '（全在起降段）'))
         out.append(_row('高度源与估计器', '（非参数）EKF 检验比', '创新检验：检验比 >1 = 该观测被拒', '—', '—',
-                        st2, ev2, suggested='' if st2 == 'ok' else '室外重标罗盘 / 查磁干扰，不是 PID 问题'))
+                        st2 if st_grav == 'ok' else 'warn', ev2,
+                        suggested=('' if st2 == 'ok' and st_grav == 'ok' else
+                                   ('加速度计检验比超线多与振动/加速度噪声有关，先看陷波（见滤波组）' if st_grav == 'warn'
+                                    and st2 == 'ok' else '室外重标罗盘 / 查磁干扰，不是 PID 问题'))))
     return out
 
 
@@ -318,11 +335,57 @@ def _px4_filter_rows(s):
     out = []
     params = s.get('params') or {}
     defs = s.get('defaults') or {}
+    vib = s.get('vibration') or {}
+    gfft = vib.get('frequency') or {}
+    hz = gfft.get('hz')
+    fft_txt = (f'sensor_gyro_fft：{gfft.get("n")} 个采样（采样率 {gfft.get("sample_rate_hz", 0):.0f} Hz），'
+               f'主峰 {hz:.0f} Hz（各轴 {gfft.get("axis_hz")}）、SNR {gfft.get("snr_db")} dB'
+               if hz else 'sensor_gyro_fft：没有（IMU_GYRO_FFT_EN 没开或日志里没写）')
+    # ---- 在机 FFT 开关 ----
+    fe = params.get('IMU_GYRO_FFT_EN')
+    if gfft.get('n'):
+        out.append(_row('滤波', 'IMU_GYRO_FFT_EN', PX4_MEANING.get('IMU_GYRO_FFT_EN', ''), fe,
+                        defs.get('IMU_GYRO_FFT_EN'), 'ok',
+                        f'在跑：{fft_txt}'))
+    else:
+        out.append(_row('滤波', 'IMU_GYRO_FFT_EN', PX4_MEANING.get('IMU_GYRO_FFT_EN', ''), fe,
+                        defs.get('IMU_GYRO_FFT_EN'), 'warn' if fe is not None and int(fe or 0) == 0 else 'unjudged',
+                        '日志里没有 sensor_gyro_fft：IMU_GYRO_FFT_EN 关着或没写这个数据集；'
+                        '开着它才有峰频，动态陷波也靠它找峰'))
+    # ---- 陷波（有在机 FFT 峰频就能判） ----
+    sg = _sug(s, 'IMU_GYRO_DNF_EN')
+    dnf = params.get('IMU_GYRO_DNF_EN')
+    nf0 = params.get('IMU_GYRO_NF0_FRQ')
+    if sg is not None:
+        out.append(_row('滤波', 'IMU_GYRO_DNF_EN', PX4_MEANING.get('IMU_GYRO_DNF_EN', ''),
+                        dnf, defs.get('IMU_GYRO_DNF_EN'), 'adjust',
+                        sg.get('reason', '') + '。' + fft_txt,
+                        suggested=_fmt(sg.get('suggested')), confidence=sg.get('confidence', '高'),
+                        fallback=f'不想用动态陷波：静态 IMU_GYRO_NF0_FRQ={hz:.0f}、NF0_BW=25 也等效'
+                                 if hz else ''))
+        # 走动态陷波时，静态那两条不用动
+        _emit(out, '滤波', ('IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW'), params, defs, 'na',
+              f'这次建议走动态陷波（DNF_EN 0→2），静态陷波这两格不用动；'
+              f'退路：IMU_GYRO_NF0_FRQ={hz:.0f} Hz、IMU_GYRO_NF0_BW=25 Hz（静态等效）')
+    elif not hz:
+        _emit(out, '滤波', ('IMU_GYRO_DNF_EN', 'IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW'), params, defs,
+              'unjudged', '日志里没有 sensor_gyro_fft 也没有高频陀螺，定不了谐振频率，陷波无从下手')
+    else:
+        on = (dnf is not None and int(dnf) != 0) or (nf0 is not None and float(nf0 or 0) > 0)
+        ev = f'{fft_txt}；IMU_GYRO_DNF_EN={_fmt(dnf)}、IMU_GYRO_NF0_FRQ={_fmt(nf0)}'
+        out.append(_row('滤波', 'IMU_GYRO_DNF_EN', PX4_MEANING.get('IMU_GYRO_DNF_EN', ''), dnf,
+                        defs.get('IMU_GYRO_DNF_EN'), 'ok' if on else 'warn', ev,
+                        suggested='' if on else f'开动态陷波 DNF_EN 0→2，或静态 NF0_FRQ={hz:.0f}、NF0_BW=25'))
+        _emit(out, '滤波', ('IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW'), params, defs, 'ok' if on else 'warn',
+              ev, suggested='' if on else f'NF0_FRQ={hz:.0f}、NF0_BW=25')
+    # ---- 总低通：需要原始高频 PSD 才判 ----
     for name in ('IMU_GYRO_CUTOFF', 'IMU_DGYRO_CUTOFF'):
         out.append(_row('滤波', name, PX4_MEANING.get(name, ''), params.get(name), defs.get(name),
                         'unjudged',
-                        '需要高频原始 IMU（SDLOG_PROFILE 高率位）或 sensor_gyro_fft 才能判；'
-                        f'当前 {_fmt(params.get(name))} Hz（默认 {_fmt(defs.get(name))}）'))
+                        '截止频率是否合适要看原始高频 PSD（log 里的 sensor_combined 只有 200 Hz）；'
+                        + (f'本日志有在机 FFT 峰频 {hz:.0f} Hz 可作旁证，但 PSD 才定得了截止频率。'
+                           if hz else '本日志既没有高频 IMU 也没有 sensor_gyro_fft。')
+                        + f'当前 {_fmt(params.get(name))} Hz（默认 {_fmt(defs.get(name))}）'))
     return out
 
 

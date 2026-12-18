@@ -142,8 +142,13 @@ def cmd_summary(args):
         print(f'  [{c["level"]:4s}] {c["name"]:10s} {c["detail"]}')
     if s['vibration']:
         v = s['vibration']
-        print(f'\n振动   p95 {v["p95"][0]:.1f}/{v["p95"][1]:.1f}/{v["p95"][2]:.1f} m/s²   '
-              f'max {v["max"][0]:.0f}/{v["max"][1]:.0f}/{v["max"][2]:.0f}   削顶 {v["clip"]}')
+        if s.get('flavor') == 'px4':
+            print(f'\n振动   p95 {v["p95"][2]:.1f} m/s²（最差 IMU{v.get("inst", 0)}；各 IMU '
+                  + '/'.join(f'{x["p95"]:.1f}' for x in (v.get('by_imu') or {}).values())
+                  + f'）   max {v["max"][2]:.1f}   削顶 {v["clip"]}')
+        else:
+            print(f'\n振动   p95 {v["p95"][0]:.1f}/{v["p95"][1]:.1f}/{v["p95"][2]:.1f} m/s²   '
+                  f'max {v["max"][0]:.0f}/{v["max"][1]:.0f}/{v["max"][2]:.0f}   削顶 {v["clip"]}')
     if s['rate']:
         r = s['rate']
         print(f'速率环 RMS Roll {r["roll_rms"]:.2f} / Pitch {r["pitch_rms"]:.2f} deg/s（{r["fs"]:.0f} Hz，全段）')
@@ -162,8 +167,11 @@ def cmd_summary(args):
         jk = ga.get('jerk') or {}
         if jk.get('slew_med') is not None:
             jr = jk.get('verdict')
-            jv = {'lower': '偏高（回杆跳）→ 建议降 MPC_JERK_MAX', 'raise': '偏低（刹车迟）→ 建议升 MPC_JERK_MAX',
-                  'ok': '合适'}.get(jr, '—')
+            jv = ({'lower': '偏高（回杆跳）→ 可选：降 MPC_JERK_MAX（不是首要问题）',
+                   'raise': '偏低（刹车迟）→ 建议升 MPC_JERK_MAX', 'ok': '合适'}.get(jr, '—')
+                  if jk.get('optional') else
+                  {'lower': '偏高（回杆跳）→ 建议降 MPC_JERK_MAX',
+                   'raise': '偏低（刹车迟）→ 建议升 MPC_JERK_MAX', 'ok': '合适'}.get(jr, '—'))
             print(f'JERK 校核  回杆推力斜率中位 {jk["slew_med"]:.2f} /s（理论 {jk["expected"]:.2f} /s，n={jk["n"]}）'
                   + (f'，松杆→减速 {jk["brake_onset"]:.2f} s' if jk.get('brake_onset') is not None else '')
                   + f' → {jv}')

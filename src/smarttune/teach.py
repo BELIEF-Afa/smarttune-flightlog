@@ -665,21 +665,41 @@ def p_raw_accel(c):
     sers = [_ser(t, np.asarray(sc[f'accelerometer_m_s2[{i}]'], float), f'加速度 {ax.upper()}', COL[ax])
             for i, ax in enumerate('xyz')]
     vz = np.asarray(sc['accelerometer_m_s2[2]'], float)
+    # 尖峰（|az|>30）按时间聚类，只报落点，不写死某份日志的时刻
+    _idx = np.where(np.abs(vz) > 30)[0]
+    _clusters = []
+    for i in _idx:
+        if _clusters and t[i] - t[_clusters[-1][-1]] < 3.0:
+            _clusters[-1].append(i)
+        else:
+            _clusters.append([i])
+    _clusters.sort(key=lambda c_: len(c_), reverse=True)
+    _where = ('，主要在 ' + '、'.join(f'{t[c_[0]]:.0f} s 起（{len(c_)} 个点）' for c_ in _clusters[:2])
+              if _clusters else '')
+    clip_n = ((c.s.get('vibration') or {}).get('clip', 0))
     rows = [
         (f'Z 轴基本贴在 −9.8，范围 {float(np.nanmin(vz)):.1f}…{float(np.nanmax(vz)):.1f} m/s²',
          '加速度计测的不是「速度」，是「速度变化有多快 + 重力」。停着不动也有 9.8 m/s²（重力，方向朝下），'
          '所以 Z 轴平时就读 −9.8；在空中匀速时也是 −9.8。这个数字是基准，不是故障。'
-         + f'本趟超出 ±30 的尖峰一共 {int((np.abs(vz) > 30).sum())} 个，集中在 90 s 附近那一小段和 114 s 落地时——'
-           '那是猛烈机动/碰地时的真实冲击，一瞬间就过去了；判断振动要看整条线「厚不厚」，不看单点。', 'info'),
-        ('三条线的「粗细」不一样：X、Y 细，Z 略粗',
+         + (f'本趟超出 ±30 的尖峰一共 {len(_idx)} 个{_where}——'
+            '那是猛烈机动/碰地/起落时的真实冲击，一瞬间就过去了；判断振动要看整条线「厚不厚」，不看单点。'
+            if len(_idx) else '本趟没有超出 ±30 的尖峰。'), 'info'),
+        (f'线的「粗细」用标准差量：X {float(np.nanstd(sc["accelerometer_m_s2[0]"])):.1f} / '
+         f'Y {float(np.nanstd(sc["accelerometer_m_s2[1]"])):.1f} / '
+         f'Z {float(np.nanstd(sc["accelerometer_m_s2[2]"])):.1f} m/s²',
          '线越粗 = 采到的抖动越大（振动）。这是原始数据（200 Hz 没经过平滑），'
          '看它有没有<b>被削平</b>：如果一串点都停在同一个数值（比如 ±16）上，就是「削顶」，量程打满了，那段数据不可信。'
-         'PX4 会把削顶次数记在 VIBE.Clip，本趟是 0。', 'info'),
+         f'PX4 会把削顶次数记在 VIBE.Clip，本趟是 {clip_n}。', 'info'),
     ]
     return dict(what='原始加速度 <code>sensor_combined.accelerometer_m_s2</code>（200 Hz，含重力），三轴。',
                 how='静止时 Z 轴 ≈ −9.8 m/s²；线的「厚度」= 振动。看有没有<b>削顶</b>（被削平）、'
                     '有没有某个轴上的持续高频抖动。',
                 charts=_chart(sers, (0, c.dur), None, 'm/s²'), read=_rd(rows)), None
+
+
+def _th(c):
+    """阈值表（collect 里按机型改过的：PX4 的振动阈值是 Flight Review 的 4.905/9.81）。"""
+    return ((c.s.get('provenance') or {}).get('thresholds') or {})
 
 
 def p_vibration(c):
@@ -692,33 +712,55 @@ def p_vibration(c):
         sers.append(_ser(c.tl(d), y, f'IMU{i} 加速度振动', (COL['blue'], COL['green'], COL['purple'])[i]))
     if not sers:
         return None, '没有 vehicle_imu_status.accel_vibration_metric（振动指标）'
+    th = _th(c)
+    lo, hi = th.get('vibe_warn', 4.905), th.get('vibe_fail', 9.81)
     vib = c.s.get('vibration') or {}
     p95 = (vib.get('p95') or [None, None, None])[-1]
     mx = (vib.get('max') or ['—', '—', '—'])[-1]
     clip = vib.get('clip', 0)
-    ok = p95 is not None and float(p95) < 30
+    inst = vib.get('inst', 0)
+    by = vib.get('by_imu') or {}
+    vals = [v['p95'] for v in by.values()] if by else []
+    ok = p95 is not None and float(p95) < lo
+    zone = ('红区' if p95 is not None and float(p95) > hi else
+            ('橙区' if p95 is not None and float(p95) > lo else '绿区'))
+    gfft = vib.get('frequency') or {}
+    reg = vib.get('regularity') or {}
     rows = [
-        (f'p95 = {p95} m/s²，最大只有 {mx}',
+        (f'最差 IMU{inst}：p95 = {p95} m/s²，最大 {mx}；三颗 IMU 的 p95 = ' + ' / '.join(f'{v:.1f}' for v in vals),
          'p95 的意思是「95% 的时间都低于这个值」，也就是「平时的天花板」。'
-         f'本趟 95% 的时间振动都在 {p95} 以下，最狠那一下也才 {mx}。'
          '这个数是飞控自己算的「机身抖得多厉害」（加速度计里高频那部分的幅值，单位 m/s²），'
-         '不是控制误差——它是机器的问题，不是参数的问题。', 'ok' if ok else 'warn'),
-        (f'削顶 clipping = {clip}',
-         '削顶 = 加速度计被震到量程打满、波形被削平，这时记下来的数是错的。0 = 没有削顶，数据可信。', 
-         'ok' if not clip else 'bad'),
-        ('判据：p95 &lt; 30 可以调参，&gt; 60 先修机器（桨平衡/轴承/螺丝/减震垫）',
-         '图上那两条横线 4.9 / 9.8 m/s² 是 Flight Review 画的「绿/橙/红」参考线，它偏严——'
-         f'多旋翼常在 10–20 之间，也都能飞。工程上以 p95 &lt; 30 为准。本趟 {p95} → 机器这关过了，可以进 PID。',
+         '不是控制误差——它是机器的问题，不是参数的问题。'
+         '三颗 IMU 各算各的，报告取最差那颗（哪颗最差，可能那颗减震没做好）。',
          'ok' if ok else 'warn'),
-        ('三个 IMU 的线叠在一起',
-         '说明三个加速度计读数一致，没有哪一个单独漂。若某条明显更高 = 那颗 IMU 没减震好或装歪了。', 'ok'),
+        (f'削顶 clipping = {clip}',
+         '削顶 = 加速度计被震到量程打满、波形被削平，这时记下来的数是错的。0 = 没有削顶，数据可信。',
+         'ok' if not clip else 'bad'),
+        (f'判据（Flight Review 的两条线）：绿 &lt; {lo:g} ／ 橙 {lo:g}–{hi:g} ／ 红 &gt; {hi:g} m/s²；本趟 {p95} → {zone}',
+         '这两条线是官方 Flight Review 页面画在振动图上的（<code>configured_plots.py</code>：4.905 / 9.81）。'
+         'PX4 官方文档没有给过「超过多少不能飞」的数字，只说「偏低总比偏高好、区间很宽」——'
+         '所以红区不是「不能飞」，是「这台机现在别指望把 PID 调紧，先把振源处理掉」。'
+         + ('本趟已在红区：先看下面的陀螺峰频并开陷波（参数体检里的 IMU_GYRO_DNF_EN）。'
+            if zone == '红区' else ''),
+         'ok' if ok else 'warn'),
     ]
+    if gfft.get('hz'):
+        rows.append((f'在机 FFT 主峰：{gfft["hz"]:.0f} Hz（各轴 {gfft["axis_hz"]}），SNR {gfft["snr_db"]} dB',
+                     '这是飞控自己做的 FFT（<code>sensor_gyro_fft</code>，只在 IMU_GYRO_FFT_EN=1 时写）。'
+                     '日志里的 sensor_combined 只有 200 Hz，100 Hz 以上的谐振在那上面全是混叠，'
+                     '只有这条能看到桨频峰。峰值频率就是陷波该对准的频率（IMU_GYRO_DNF_EN 或用静态 NF0_FRQ）。',
+                     'warn' if zone != '绿区' else 'info'))
+    if reg.get('drop'):
+        rows.append((f'采样间隔：p95 {reg["p95_ms"]} ms、最大 {reg["max_ms"]} ms；按 60 s 分段 '
+                     f'{reg["seg_max_hz"]:.0f}→{reg["seg_min_hz"]:.0f} Hz（{reg["seg_min_at"]:.0f} s 起）',
+                     '记录间隔中途变长 = SD 卡写不过来。全程「平均采样率」会被前面正常那段拉高、看不出掉速；'
+                     '这一段的频谱和延迟可信度要打折。', 'warn'))
     return dict(what='PX4 自己算的振动指标 <code>vehicle_imu_status.accel_vibration_metric</code>（m/s²）：'
-                     '加速度计采样里高频分量的幅值。三个 IMU 各一条。',
-                how='越低越好；&lt;30 才谈调参，&gt;60 先修机器（桨平衡、电机轴承、螺丝、减震）。'
+                     '加速度计采样里高频分量的幅值。三颗 IMU 各一条。',
+                how=f'越低越好；Flight Review 的线是绿 &lt;{lo:g}、橙 {lo:g}–{hi:g}、红 &gt;{hi:g} m/s²（本机取的是官方那两条线）。'
                     '同时看 clipping（削顶）是否为 0——削顶了这段数据不可用。',
-                charts=_chart(sers, (0, c.dur), (0, max(30.0, float(np.nanmax(np.concatenate([s['y'] for s in sers]))) * 1.2)),
-                              'm/s²', hlines=(4.905, 9.81)), read=_rd(rows)), None
+                charts=_chart(sers, (0, c.dur), (0, max(hi * 2.5, float(np.nanmax(np.concatenate([s['y'] for s in sers]))) * 1.15)),
+                              'm/s²', hlines=(lo, hi)), read=_rd(rows)), None
 
 
 def p_raw_gyro(c):
@@ -1629,11 +1671,14 @@ def _sec6(c, rows):
                       '#2e7d32'))
 
     p95 = (vib.get('p95') or [None])[-1]
+    lo_v, hi_v = _th(c).get('vibe_warn', 4.905), _th(c).get('vibe_fail', 9.81)
     if p95 is not None:
-        if p95 > 30:
-            steps.append(('看振动', f'p95 {p95} m/s² > 30 → 先修机器（桨平衡/轴承/螺丝/减震），别调参数。', '#c62828'))
+        if p95 > hi_v:
+            steps.append(('看振动', f'最差 IMU p95 {p95} m/s² > {hi_v:g}（Flight Review 红区）→ 先开陷波/修机器（桨平衡、轴承、螺丝、减震），别调 PID。', '#c62828'))
+        elif p95 > lo_v:
+            steps.append(('看振动', f'p95 {p95} m/s² 在橙区（{lo_v:g}–{hi_v:g}）→ 先看有没有陀螺谐振峰、把陷波开起来，再谈调参。', '#ef6c00'))
         else:
-            steps.append(('看振动', f'p95 {p95} m/s² &lt; 30、削顶 {vib.get("clip", 0)} → 机器这关过。', '#2e7d32'))
+            steps.append(('看振动', f'p95 {p95} m/s² &lt; {lo_v:g}（绿区）、削顶 {vib.get("clip", 0)} → 机器这关过。', '#2e7d32'))
 
     if hv:
         steps.append(('看静悬指标',
@@ -1754,13 +1799,20 @@ def _sec7(c, rows):
         items.append(('「电机经常贴上限 = PID 不够」',
                       f'本趟饱和 {sat}% 时间贴上限（判据 &lt;5%）→ 没有饱和问题，别拿「顶限」当加 P 的理由。'))
 
+    _lo, _hi = _th(c).get('vibe_warn', 4.905), _th(c).get('vibe_fail', 9.81)
     if vib.get('p95') and vib.get('max'):
         p95 = vib['p95'][-1]
         mx = vib['max'][-1]
-        if p95 and mx and float(mx) < 2 * float(p95):
+        if p95 and mx and float(mx) < 2 * float(p95) and float(p95) <= _hi:
             items.append(('「看振动单点最大值」',
                           f'本趟 p95 {p95}、max {mx} m/s²，两者接近、没有尖峰 → 振动平稳（判据看 p95）。'
                           f'单点 max 常被起降/碰撞拉高，不如 p95 可靠。'))
+        if p95 is not None and float(p95) > _hi:
+            items.append(('「振动 p95 十几，离 AP 的 30 还差得远 → 正常，直接调 PID」',
+                          f'PX4 的 accel_vibration_metric（加速度高频幅值）和 ArduPilot 的 VIBE（加速度标准差的换算）'
+                          f'不是一个量，别拿 30/60 去套。官方 Flight Review 画的线是 {_lo:g} / {_hi:g} m/s²，'
+                          f'本趟最差 IMU 的 p95 = {p95} → <b>红区</b>。'
+                          f'文档没说红区不能飞，但「这台机现在别指望把 PID 调紧」，先看陀螺峰频、开陷波、查桨与减震。'))
 
     out = ['<div class="card" id="s7"><h2>7. 常见误判（只列本份日志里真的出现或差点出现的）</h2>']
     if items:

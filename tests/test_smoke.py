@@ -85,10 +85,27 @@ class TestPx4Log(unittest.TestCase):
         self.assertIn('MC_ROLLRATE_P', by)
         self.assertIn('unjudged', {r['status'] for r in rows})
         # log_29 是 JERK=60 那趟：应给出 MPC_JERK_MAX 60→30（回杆推力斜率 3.76 /s）
-        jk = s['suggestions'][0]
-        self.assertEqual(jk['param'], 'MPC_JERK_MAX')
+        jk = next(g for g in s['suggestions'] if g['param'] == 'MPC_JERK_MAX')
         self.assertEqual(jk['suggested'], 30)
         self.assertEqual((s.get('gain_analysis') or {}).get('jerk', {}).get('verdict'), 'lower')
+        # 振动：PX4 用 Flight Review 的 4.905/9.81 两条线，三颗 IMU 取最差（log_29 最差 IMU2 p95 11.5 → 红区）
+        self.assertAlmostEqual(s['provenance']['thresholds']['vibe_warn'], 4.905, places=3)
+        self.assertAlmostEqual(s['provenance']['thresholds']['vibe_fail'], 9.81, places=2)
+        vib = s['vibration']
+        self.assertEqual(vib['inst'], 2)
+        self.assertGreater(vib['by_imu']['2']['p95'], 9.81)
+        gate = {c['name']: c for c in s['checks']}
+        self.assertEqual(gate['加速度振动指标 p95（最差 IMU2）']['level'], 'fail')
+        # 在机 FFT：sensor_gyro_fft 有峰频 → 陷波关着就判「建议调整」
+        self.assertIsNotNone(vib.get('frequency'))
+        self.assertGreater(vib['frequency']['hz'], 50)
+        self.assertEqual(by['IMU_GYRO_DNF_EN']['status'], 'adjust')
+        # 振动红区时不给 PID 增益建议
+        self.assertFalse([g for g in s['suggestions'] if g['param'].startswith('MC_ROLLRATE')])
+        # 采样规整度 + EKF 重置计数进了质量门
+        names = {c['name'] for c in s['checks']}
+        self.assertIn('采样间隔规整度', names)
+        self.assertIn('resets', s['ekf'])          # EKF 姿态/位置重置计数（log_29 为 0 次，不进门）
         # 教学页（PX4 版）：面板顺序照 Flight Review、覆盖表、缺数据的面板不生成
         from smarttune import teach
         t = teach.render(s, log)

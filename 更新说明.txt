@@ -1,4 +1,56 @@
-﻿0.9.4：无损精简（去重复实现 / 死代码）——7617 → 7475 行（−142）
+﻿0.9.5：按 log_38 核对表修正 8 处（振动标尺 / 在机 FFT 与陷波 / 硬编码 / JERK 降级 / 质量门补项）
+==========================================================================================
+
+一、振动阈值与量纲（高）
+  * PX4 的 vehicle_imu_status.accel_vibration_metric（m/s²）与 ArduPilot 的 VIBE 不是一个量：
+    之前把 AP 的 30/60 套在 PX4 上，log_38 的 p95 16.5 判成「正常」。现改用官方 Flight Review
+    的两条线 4.905（橙）/ 9.81（红），AP 仍 30/60（config.THRESH 新增 vibe_px4_warn/vibe_px4_fail，
+    collect 里按 is_px4 切换；--vibe-warn/--vibe-fail 可覆盖）。
+  * VIBE 改为每颗 IMU 一条（I = IMU 序号），不再把同一个标量塞进 X/Y/Z 三个轴；
+    全报告取最差那颗（analyze.vib_worst / vib_inst），文字改「加速度振动指标 p95（最差 IMU2）」。
+  * 老日志的影响：log_27/28/29 的 p95 分别 10.5/10.4/11.5，也落在红区 → 这几份现在同样「先治振动、
+    不出 PID 增益建议」，并会给出陷波建议。
+
+二、在机 FFT 与陷波（高）
+  * 新增 px4log.gyro_fft_summary()：读 sensor_gyro_fft 的 peak_frequencies_*/peak_snr_*（每轴取第 1 个峰、
+    SNR≥6 dB），存 log.ds['gyro_fft']（log_38：主峰 140 Hz，各轴 143.6/140.2/136.5，SNR 12.5 dB）。
+  * 新增参数行 IMU_GYRO_FFT_EN / IMU_GYRO_DNF_EN / IMU_GYRO_NF0_FRQ / IMU_GYRO_NF0_BW
+    （PX4_PARAM_TABLE / PX4_DEFAULTS / PX4_PARAM_INFO 补齐）。
+  * 规则：FFT 有峰而 IMU_GYRO_DNF_EN=0、NF0_FRQ=0 → 「建议调整 0→2」（位掩码 bit1=用在机 FFT 找峰；
+    bit0=ESC 转速用不了时要说明），并给静态退路 NF0_FRQ=峰频、NF0_BW=25；同时出 findings 一条 warn。
+  * IMU_GYRO_CUTOFF / IMU_DGYRO_CUTOFF 的「未判」理由改成「要原始高频 PSD，sensor_combined 只有 200 Hz」。
+
+三、删掉硬编码「实测」（中）
+  * px4gain jerk_suggest 删「同一架机 JERK=15 实测 1.28 /s、JERK=60 时 3.76 /s」；
+    「实测≈理论」改成按实测/理论比值措辞；判据 2.0 /s 明写「本工具的经验线，不是 PX4 规范」。
+  * MC_REF_FF 理由里的「实测 1.0 → 0.35 静悬 RMS 降回 2–4 deg/s」标注为历史日志经验值（非本份实测）。
+  * teach.p_raw_accel 删写死的「90 s 附近和 114 s 落地」→ 按本日志 |az|>30 的尖峰聚类生成；
+    「X/Y 细、Z 略粗」改成三轴标准差实数；VIBE.Clip 改成读本份日志的数。
+
+四、MPC_JERK_MAX：统计口径 + 降级（中）
+  * throttle_events 剔除起飞 3 s 内（vehicle_land_detected 1→0 起算）、落地状态、推力摆幅 <0.02 的事件
+    （log_38 从 6 个事件 → 4 个，p95 从 5.56 → 2.57）。
+  * hover 优先用实测悬停推力（四路电机 control 均值中位 0.572），其次 EKF hover_thrust_estimate；
+    理由里写明取值与来源。
+  * 超判据 <1.5 倍视为「可选」：status 变 注意、suggested 写「可选 30（不是首要问题）」、confidence 低、
+    findings 降为 info；≥1.5 倍才按「建议调整」走原来的单步。
+  * 结论区只收 warn/major 级的参数体检条目（info 的 MC_REF_FF、dropout 提示不再进结论）；
+    MC_REF_FF 的提示门槛 0.3 → 0.6，与参数体检的「合格 <0.6」对齐。
+
+五、质量门补项（低）
+  * 静悬段文案改「姿态 <10°、摇杆回中 ±0.1、角速度指令 <15 °/s」，与 hover_metrics 实际掩码一致。
+  * EKF 检验比加入 gravity（三轴合成）：log_38 p95 3.89、36.5% 时间 >1 → 判「注意」并提示先看振动/陷波。
+  * 新增 reset_summary：EKF 姿态/位置重置计数，只报「空中（landed=0 且 z<-0.5 m）」的重置（log_38：65.3 s
+    位置 xy/z 与 65.4 s 姿态各重置一次）。
+  * 新增 imu_regularity：相邻间隔 p50/p95/max + 60 s 分段采样率，最低分段低于最高 80% 即报（log_38：
+    199→152 Hz，掉速 24%，180 s 起；平均 168 Hz 看不出来）。
+  * 新增日志丢包 check（dropouts>0 → warn）；报告振动统计取最差 IMU、阈值按 PX4/AP 区分口径。
+
+验证：log_38 判定「不建议按调 PID 处理这份日志」（质量门 vibration fail、陷波 warn、EKF 重置 warn、
+采样掉速 warn）；参数体检 35 项：建议调整 1（IMU_GYRO_DNF_EN 0→2）/ 注意 2 / 不适用 2 / 未判 14 / 合格 16。
+26 项单测（新增振动标尺、最差 IMU、FFT/陷波、采样规整度、EKF resets 断言）通过。
+
+0.9.4：无损精简（去重复实现 / 死代码）——7617 → 7475 行（−142）
 ==============================================================
 
 改了什么（全部输出逐字节比对过，除版本号外与 0.9.3 一致）：

@@ -1,12 +1,16 @@
 """阈值、默认值与常量"""
 
-VERSION = '0.9.4'
+VERSION = '0.9.5'
 
 # 质量门阈值（可在命令行用 --vibe-warn 等覆盖）
 THRESH = {
     'imu_min_hz': 100.0,       # 低于此值做不了谐振频谱
-    'vibe_warn': 30.0,         # VibeZ p95 偏高
-    'vibe_fail': 60.0,         # VibeZ p95 严重
+    'vibe_warn': 30.0,         # ArduPilot VIBE p95 偏高（VIBE 单位 m/s²，AP 的常用标尺）
+    'vibe_fail': 60.0,         # ArduPilot VIBE p95 严重
+    # PX4 accel_vibration_metric 是另一个量（加速度高频分量的幅值），官方 Flight Review 画的是
+    # 绿 4.905 / 橙 9.81 m/s² 两条线（flight_review configured_plots.py，PX4 ≥1.13 单位才是 m/s²）
+    'vibe_px4_warn': 4.905,
+    'vibe_px4_fail': 9.81,
     'motor_sat_pct': 5.0,      # 贴上限时间占比
     'attitude_fail_deg': 60.0, # 姿态超过此角度视为失控
     'd_over_p': 0.10,          # D/P 比值警戒线
@@ -99,6 +103,8 @@ PX4_DEFAULTS = {
     'MC_ROLLRATE_FF': 0.0, 'MC_PITCHRATE_FF': 0.0, 'MC_YAWRATE_FF': 0.0,
     'MC_ROLLRATE_MAX': 220.0, 'MC_YAWRATE_MAX': 200.0, 'MPC_XY_VEL_MAX': 12.0,
     'MPC_XY_VEL_X_MAX': 12.0, 'MPC_XY_VEL_Y_MAX': 12.0,
+    'IMU_GYRO_DNF_EN': 0, 'IMU_GYRO_NF0_FRQ': 0.0, 'IMU_GYRO_NF0_BW': 20.0,
+    'IMU_GYRO_FFT_EN': 1, 'IMU_GYRO_FFT_MIN': 30.0, 'IMU_GYRO_FFT_MAX': 150.0,
 }
 
 # PX4 报告参数体检表里展示的字段
@@ -114,6 +120,7 @@ PX4_PARAM_TABLE = [
     'MPC_ACC_HOR_MAX', 'MPC_TILTMAX_AIR', 'MPC_MAN_Y_TAU', 'MPC_THR_MAX',
     'MPC_MANTHR_MIN', 'IMU_DGYRO_CUTOFF', 'MC_ROLLRATE_FF', 'MC_PITCHRATE_FF',
     'MC_YAWRATE_FF', 'MC_ROLLRATE_MAX', 'MC_YAWRATE_MAX', 'MPC_XY_VEL_MAX',
+    'IMU_GYRO_DNF_EN', 'IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW', 'IMU_GYRO_FFT_EN',
 ]
 
 # PX4 参数含义（大白话）
@@ -160,4 +167,9 @@ PX4_PARAM_INFO = {
     'MPC_POS_MODE': '定点模式摇杆映射：4 加速度模式（带写死的 expo），3 速度模式等。',
     'EKF2_HGT_REF': 'EKF 高度基准：0 气压，1 GNSS（出厂默认），2 测距仪，3 视觉。',
     'EKF2_RNG_CTRL': '测距仪高度融合：0 关，1 开，2 条件开启（有有效数据才用）。',
+    'IMU_GYRO_DNF_EN': '陀螺动态陷波开关（位掩码）：bit0=1 用 ESC 转速，bit1=2 用在机 FFT 找峰；'
+                       '0 = 关。开了才会把桨/机架那根谐振频率自动压下去。',
+    'IMU_GYRO_NF0_FRQ': '陀螺静态陷波 1 的中心频率（Hz）：0 = 关，填测到的谐振频率（如 140）。',
+    'IMU_GYRO_NF0_BW': '陀螺静态陷波 1 的带宽（Hz）：默认 20，压不干净可放宽到 25–30。',
+    'IMU_GYRO_FFT_EN': '在机陀螺 FFT 开关（默认 1）：开它才有 sensor_gyro_fft 峰频，动态陷波也靠它。',
 }

@@ -1,6 +1,6 @@
 """阈值、默认值与常量"""
 
-VERSION = '0.9.6'
+VERSION = '0.9.7'
 
 # 质量门阈值（可在命令行用 --vibe-warn 等覆盖）
 THRESH = {
@@ -104,6 +104,7 @@ PX4_DEFAULTS = {
     'MC_ROLLRATE_MAX': 220.0, 'MC_YAWRATE_MAX': 200.0, 'MPC_XY_VEL_MAX': 12.0,
     'MPC_XY_VEL_X_MAX': 12.0, 'MPC_XY_VEL_Y_MAX': 12.0,
     'IMU_GYRO_DNF_EN': 0, 'IMU_GYRO_NF0_FRQ': 0.0, 'IMU_GYRO_NF0_BW': 20.0,
+    'IMU_GYRO_NF1_FRQ': 0.0, 'IMU_GYRO_NF1_BW': 20.0,
     'IMU_GYRO_FFT_EN': 1, 'IMU_GYRO_FFT_MIN': 30.0, 'IMU_GYRO_FFT_MAX': 150.0,
 }
 
@@ -120,7 +121,8 @@ PX4_PARAM_TABLE = [
     'MPC_ACC_HOR_MAX', 'MPC_TILTMAX_AIR', 'MPC_MAN_Y_TAU', 'MPC_THR_MAX',
     'MPC_MANTHR_MIN', 'IMU_DGYRO_CUTOFF', 'MC_ROLLRATE_FF', 'MC_PITCHRATE_FF',
     'MC_YAWRATE_FF', 'MC_ROLLRATE_MAX', 'MC_YAWRATE_MAX', 'MPC_XY_VEL_MAX',
-    'IMU_GYRO_DNF_EN', 'IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW', 'IMU_GYRO_FFT_EN',
+    'IMU_GYRO_DNF_EN', 'IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW',
+    'IMU_GYRO_NF1_FRQ', 'IMU_GYRO_NF1_BW', 'IMU_GYRO_FFT_EN',
 ]
 
 # PX4 参数含义（大白话）
@@ -171,5 +173,7 @@ PX4_PARAM_INFO = {
                        '0 = 关。开了才会把桨/机架那根谐振频率自动压下去。',
     'IMU_GYRO_NF0_FRQ': '陀螺静态陷波 1 的中心频率（Hz）：0 = 关，填测到的谐振频率（如 140）。',
     'IMU_GYRO_NF0_BW': '陀螺静态陷波 1 的带宽（Hz）：默认 20，压不干净可放宽到 25–30。',
+    'IMU_GYRO_NF1_FRQ': '陀螺静态陷波 2 的中心频率（Hz）：0 = 关，用于第二个峰簇（如 77 Hz 那根）。',
+    'IMU_GYRO_NF1_BW': '陀螺静态陷波 2 的带宽（Hz）：默认 20。',
     'IMU_GYRO_FFT_EN': '在机陀螺 FFT 开关（默认 1）：开它才有 sensor_gyro_fft 峰频，动态陷波也靠它。',
 }

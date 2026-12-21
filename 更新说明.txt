@@ -1,4 +1,53 @@
-﻿0.9.6：陷波状态分支 / 暂不改不冒充合格 / 采样快慢两档 / 阶跃脉冲误判
+﻿0.9.7：算参数模块 px4calc（ACC_HOR / JERK / THR_HOVER / 陷波）+ 多峰簇聚类
+====================================================================
+
+一、新增 px4calc.py（约 480 行）：只算有明确公式或统计判据的参数，算不出不给
+  * MPC_ACC_HOR / MPC_ACC_HOR_MAX：用 trajectory_setpoint 的 acceleration[0..1] 算 armed 段
+    水平加速度 a_h 分布（p95 / max / 顶限占比）；可达上限 = g·tan(MPC_TILTMAX_AIR)
+    （v1.18 源码 MulticopterPositionControl.cpp:521 setTiltLimit 对速度/加速度模式统一用该参数）。
+    参数 > 上限 → 建议对齐 0.88×上限（取 0.5 的倍数），顶限占比 ≥3% 把握高、否则中；
+    MPC_POS_MODE=4 时 MPC_ACC_HOR_MAX 不生效，另给「同步」低把握一条。
+  * MPC_JERK_MAX：加速度设定差分（3 点中值滤波）出 p50/p95/p99/max 与触 0.9×限值占比；
+    触限 ≤2% 且 p99 <0.85×现值 → 取 5 的倍数给建议。几乎没机动（a_h≥2 m/s² 时间 <2%）判
+    「未判：本趟几乎没机动」，不再对轻悬停日志硬算 jerk（log_40 → 未判；log_38/39 → 35→30）。
+    px4log.suggestions 里与 px4gain 的 MPC_JERK_MAX 建议合并：同一参数两边都出数取更小
+    （log_29 60→30 不变，理由里注明 px4calc 本会给 40/取更保守 30）。
+  * MPC_THR_HOVER：EKF hover_thrust_estimate / 推力设定悬停中位（armed 且 a_h<0.5）/ 四路电机
+    均值中位三者取中位，与参数差 ≤0.03 判合格。
+  * 陷波：sensor_gyro_fft 的 peak_frequencies_* / peak_snr_* 做峰频聚类（_fft_bands：2 Hz 直方图 +
+    平滑 + 12 Hz 最小间距），输出每簇 hz/p5–p95/share/snr 与有效峰占比；log_40 的 76/143 Hz 两簇
+    不再被「各轴中位」误判成单一 140 Hz。
+    - 有效峰占比 <85% 或 SNR <15 dB → 静态陷波（NF0_FRQ=主峰簇中位、NF0_BW 覆盖 p5–p95），
+      否则 DNF_EN 0→2；已被静态覆盖就不动。
+    - 未覆盖峰簇：有高率 vehicle_angular_velocity（>150 Hz）就用单频 DFT（_tone_amp_deg，要求
+      fs ≥2.3×f 防混叠）量陷波后幅值，<0.5 deg/s 判噪声量级「不必加 NF1」、≥0.5 才建议 NF1
+      （log_40：76 Hz 簇 0.02 deg/s → 不加）；没有高率日志写「先不加，要判需高率短飞」。
+    - IMU_GYRO_CUTOFF：有高率陀螺时算 20 Hz 以上能量 + 2 阶巴特沃斯衰减/相位代价；20 Hz 以上
+      <1.0 deg/s 判保持（log_40：0.67 deg/s、40 Hz 保持）。
+  * 修复 log_40 原「中心频率偏离主峰 64 Hz」误报（findings 改按峰簇覆盖判定）；结论/建议里的
+    陷波与悬停推力改用 calc 结果。
+
+二、版本与配置
+  * config.VERSION 与 pyproject 版本同步 0.9.7；PX4 参数表/默认值/含义补齐 IMU_GYRO_NF1_FRQ/NF1_BW。
+  * COVERAGE 表：ACC_HOR、IMU_GYRO_CUTOFF、陷波 从「未判」改为已覆盖（算参数模块）。
+
+三、测试（33 项，+5）
+  * 新增 test_fft_bands_splits_two_modes / test_butter2_numbers / test_acc_hor_and_jerk_rules，
+    以及审查补的 test_nf0_row_not_claiming_main_band_when_uncovered / test_ap_meaning_table_present /
+    test_tilt_rows_no_none_when_no_large_tilt。
+
+四、审查修的问题
+  * paramcheck.AP_MEANING 被误删（AP 日志参数体检会 NameError）→ 恢复并加单测。
+  * log_40 参数行 NF0 写「已开、覆盖主峰簇」但主峰簇 76 Hz（50%）其实未覆盖 → 改为
+    「覆盖 143 Hz 簇（29%）；主峰簇 76 Hz（50%）未覆盖，陷波后仅 0.02 deg/s」。
+  * findings 标题「未覆盖的弱峰簇不必加陷波」改为带实测幅值；日志已含高率陀螺时验证句不再叫
+    用户「加高率位复飞」而是直接说幅值已量到。
+  * 教学页振动面板：红区且陷波已开时不再提示「并开陷波（DNF_EN）」，改为「靠桨/轴承/螺丝/减震」；
+    在机 FFT 行按峰簇列覆盖状态，ok_secondary_weak 时写明不必加 NF1。
+  * log_41（纯悬停、最大倾角 4.5°≤5°）倾角两行曾印出「需推力 None、上限 None、余量 None%」→
+    改为「本趟没有大倾角机动，算不出推力余量」判未判，数值统一走 _fmt。
+
+0.9.6：陷波状态分支 / 暂不改不冒充合格 / 采样快慢两档 / 阶跃脉冲误判
 ====================================================================
 
 一、振动与陷波结论按「陷波开没开」分支（analyze.findings_common、px4log.findings）

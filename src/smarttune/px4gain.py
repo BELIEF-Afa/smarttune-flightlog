@@ -603,11 +603,9 @@ def suggest(log, hover, rate, delay, th, vib_bad, max_step=0.10):
     if ref_ff is not None and ref_ff >= 0.6:
         out.append(dict(param='MC_REF_FF', current=round(float(ref_ff), 2), suggested=0.35,
                         reason=f'参考模型前馈开到 {ref_ff:.2f}（默认 0，上限 1）：姿态目标的 0.5–2 Hz 抖动被 '
-                               f'_omega_correction 当微分放大后 1:1 灌进速率环，静悬时表现为“太硬 + GPS 模式抖”'
-                               f'（历史日志经验值，非本份日志实测，供参考：同一架机 1.0 时静悬陀螺 RMS '
-                               f'16–19 deg/s、位置环 ±0.3 m 0.1 Hz 慢摆；降到 0.35 后回到 2–4 deg/s）。'
-                               f'先降到 0.35 复飞看抖动；还嫌硬再 0.2',
-                        confidence='高'))
+                               f'参考模型前馈放大后灌进速率环，静悬时表现为“太硬 + 位置模式抖”。'
+                               f'先降到 0.35 复飞看抖动；还嫌硬再 0.2（这条是规则，不是本份日志算出来的数）',
+                        confidence='中'))
 
     td = 1.0 / (2 * np.pi * float(log.parm.get('IMU_DGYRO_CUTOFF', 20.0) or 20.0))
     at = _autotune_gains(log)
@@ -754,10 +752,14 @@ COVERAGE = [
      '静悬姿态跟踪 <2° 即合格；不给角度环增益建议（角度环单独调要另做阶跃测试）'),
     ('MPC_Z_VEL_MAX_UP/DN、MPC_ACC_UP_MAX/DOWN_MAX', '未判', 'gap',
      '需要可靠的「下降—松杆」切段（lps.vz 有 NaN 段、且与实测对不齐），工具尚未建；10-17 那次下降超调 30–47% 是手算的，工具不会自己下结论'),
-    ('MPC_ACC_HOR / MPC_ACC_HOR_MAX、MPC_XY_P / MPC_XY_VEL_*', '未判', 'gap',
-     '位置/速度环参数要看定点巡航与松杆刹车段的轨迹，本工具未做'),
-    ('IMU_GYRO_CUTOFF / IMU_DGYRO_CUTOFF / 陷波（IMU_GYRO_DNF_*）', '未判', 'gap',
-     '需要高频原始 IMU 或 sensor_gyro_fft，日志里没有 → 判不了，别拿它当「没问题」'),
+    ('MPC_ACC_HOR / MPC_ACC_HOR_MAX', '算参数（px4calc.acc_hor）', 'checked',
+     'trajectory_setpoint 的 a_h 分布与顶限占比（≥99.5%·g·tan(MPC_TILTMAX_AIR)）；参数高于物理上限就对齐到 0.88×上限'),
+    ('MPC_XY_P / MPC_XY_VEL_*', '未判', 'gap',
+     '位置/速度环增益要看定点巡航与松杆刹车的速度跟踪，本工具未做'),
+    ('IMU_GYRO_CUTOFF / IMU_DGYRO_CUTOFF', '算参数（px4calc.filters）', 'partial',
+     '有高率 vehicle_angular_velocity（>150 Hz）时算 20 Hz 以上能量 + 2 阶巴特沃斯衰减/相位代价；只有 47 Hz 记录时判不了'),
+    ('陷波 IMU_GYRO_NF0/NF1/DNF（在机 FFT）', '算参数（px4calc.filters）', 'checked',
+     'sensor_gyro_fft 峰频聚类（中心/p5–p95/占比/SNR/有效峰占比）→ 静态或动态、中心/带宽、是否已覆盖、未覆盖峰簇在陷波后陀螺上的能量'),
     ('EKF2_*（高度源、磁力计门限等）', '新息检验比 + 高度源组合', 'partial',
      'estimator_innovation_test_ratios 的 vel/pos/mag/height p95；EKF2_HGT_REF + MPC_ALT_MODE 组合体检'),
 ]

@@ -1244,6 +1244,7 @@ def collect(log, trim_end=5.0, window=10.0, thresh=None, prev=None):
         },
         hover=(px4log.hover_metrics(log) if is_px4 else None),
         gain_analysis=(getattr(log, '_gain_info', None) if is_px4 else None),
+        calc=(getattr(log, '_calc_info', None) if is_px4 else None),
         flavor='px4' if is_px4 else 'ap',
         params={k: log.parm.get(k) for k in (config.PX4_PARAM_TABLE if is_px4 else config.PARAM_TABLE)
                 if k in log.parm},

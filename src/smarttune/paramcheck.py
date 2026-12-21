@@ -106,6 +106,8 @@ PX4_MEANING = {
     'IMU_GYRO_DNF_EN': '陀螺动态陷波开关（位掩码）：1=用 ESC 转速，2=用在机 FFT 找峰，0=关。',
     'IMU_GYRO_NF0_FRQ': '陀螺静态陷波中心频率（Hz）：0=关，填测到的谐振频率。',
     'IMU_GYRO_NF0_BW': '陀螺静态陷波带宽（Hz）：默认 20。',
+    'IMU_GYRO_NF1_FRQ': '陀螺静态陷波 2 的中心频率（Hz）：0=关，用于第二个峰簇。',
+    'IMU_GYRO_NF1_BW': '陀螺静态陷波 2 的带宽（Hz）：默认 20。',
     'IMU_GYRO_FFT_EN': '在机陀螺 FFT 开关（默认 1）：开它才有 sensor_gyro_fft 峰频。',
 }
 
@@ -214,43 +216,100 @@ def _px4_pos_rows(s):
     defs = s.get('defaults') or {}
     g = s.get('gain_analysis') or {}
     ex = g.get('extra') or {}
-    # ACC_HOR / MAX
-    for name in ('MPC_ACC_HOR', 'MPC_ACC_HOR_MAX'):
-        out.append(_row('位置与高度环', name, PX4_MEANING.get(name, ''), params.get(name), defs.get(name),
-                        'unjudged',
-                        '需要定点巡航/松杆刹车段的轨迹（位置→速度跟踪），本工具未建该切段；'
-                        f'当前 {_fmt(params.get(name))} 为默认 {_fmt(defs.get(name))} 的 '
-                        f'{"" if _dev(params.get(name), defs.get(name)) is None else str(round(_dev(params.get(name), defs.get(name)))) + "%"}'))
-    # JERK
-    jk = g.get('jerk') or {}
+    calc = s.get('calc') or {}
+
+    # ---- ACC_HOR / ACC_HOR_MAX：倾斜角上限 → 可达水平加速度（px4calc.acc_hor） ----
+    ah = calc.get('acc_hor') or {}
+    sg = _sug(s, 'MPC_ACC_HOR')
+    if sg is not None:
+        out.append(_row('位置与高度环', 'MPC_ACC_HOR', PX4_MEANING.get('MPC_ACC_HOR', ''),
+                        params.get('MPC_ACC_HOR'), defs.get('MPC_ACC_HOR'), 'adjust',
+                        sg.get('reason', ''), suggested=_fmt(sg.get('suggested')),
+                        confidence=sg.get('confidence', '中'),
+                        fallback='想更保守再降 0.5；嫌机动肉回原值'))
+    elif ah and ah.get('limit') is not None:
+        out.append(_row('位置与高度环', 'MPC_ACC_HOR', PX4_MEANING.get('MPC_ACC_HOR', ''),
+                        params.get('MPC_ACC_HOR'), defs.get('MPC_ACC_HOR'), 'ok',
+                        f'倾斜角上限 g·tan(MPC_TILTMAX_AIR={ah.get("tiltmax"):g}°) = {ah.get("limit"):g} m/s² ≥ '
+                        f'MPC_ACC_HOR={_fmt(params.get("MPC_ACC_HOR"))}；armed 段 a_h p95={ah.get("p95")}、'
+                        f'顶限（≥99.5% 上限）占 {ah.get("clamp_pct")}%（n={ah.get("n")}）'))
+    else:
+        out.append(_row('位置与高度环', 'MPC_ACC_HOR', PX4_MEANING.get('MPC_ACC_HOR', ''),
+                        params.get('MPC_ACC_HOR'), defs.get('MPC_ACC_HOR'), 'unjudged',
+                        f'没有 trajectory_setpoint 或 MPC_TILTMAX_AIR，算不了 a_h 顶限占比；'
+                        f'当前 {_fmt(params.get("MPC_ACC_HOR"))}（默认 {_fmt(defs.get("MPC_ACC_HOR"))}）'))
+    sg2 = _sug(s, 'MPC_ACC_HOR_MAX')
+    pm = params.get('MPC_POS_MODE')
+    mode4 = pm is not None and int(pm) == 4
+    if sg2 is not None:
+        out.append(_row('位置与高度环', 'MPC_ACC_HOR_MAX', PX4_MEANING.get('MPC_ACC_HOR_MAX', ''),
+                        params.get('MPC_ACC_HOR_MAX'), defs.get('MPC_ACC_HOR_MAX'), 'warn',
+                        sg2.get('reason', ''), suggested=_fmt(sg2.get('suggested')),
+                        confidence=sg2.get('confidence', '低')))
+    elif mode4:
+        out.append(_row('位置与高度环', 'MPC_ACC_HOR_MAX', PX4_MEANING.get('MPC_ACC_HOR_MAX', ''),
+                        params.get('MPC_ACC_HOR_MAX'), defs.get('MPC_ACC_HOR_MAX'), 'ok',
+                        f'MPC_POS_MODE=4（加速度模式）下不生效（PX4 文档：mode 4 用 MPC_ACC_HOR），'
+                        f'当前 {_fmt(params.get("MPC_ACC_HOR_MAX"))} 只影响切到其它模式时'))
+    else:
+        out.append(_row('位置与高度环', 'MPC_ACC_HOR_MAX', PX4_MEANING.get('MPC_ACC_HOR_MAX', ''),
+                        params.get('MPC_ACC_HOR_MAX'), defs.get('MPC_ACC_HOR_MAX'), 'unjudged',
+                        f'当前 {_fmt(params.get("MPC_ACC_HOR_MAX"))}（默认 {_fmt(defs.get("MPC_ACC_HOR_MAX"))}）'))
+
+    # ---- JERK：px4calc.jerk 先判「限值有没有在起作用」；触限/接近时退回 px4gain 的回杆斜率判据 ----
+    jk = calc.get('jerk') or {}
+    jv = g.get('jerk') or {}
     sg = _sug(s, 'MPC_JERK_MAX')
-    jv, jd = jk.get('verdict'), params.get('MPC_JERK_MAX')
+    jd = params.get('MPC_JERK_MAX')
     if sg is not None:
         opt = bool(sg.get('optional'))
         out.append(_row('位置与高度环', 'MPC_JERK_MAX', PX4_MEANING['MPC_JERK_MAX'], jd, defs.get('MPC_JERK_MAX'),
                         'warn' if opt else 'adjust', sg.get('reason', ''),
                         suggested=('可选 ' if opt else '') + _fmt(sg.get('suggested')) + ('（不是首要问题）' if opt else ''),
                         confidence=sg.get('confidence', ''),
-                        fallback=('嫌刹车迟可回 35' if jv == 'lower' else '嫌回杆跳回 25')))
-    elif jv == 'ok' and jk.get('slew_med') is not None:
+                        fallback='嫌刹车迟可回原值' if jk.get('verdict') == 'lower' else '嫌回杆跳回原值'))
+    elif jk.get('verdict') == 'not_binding':
         out.append(_row('位置与高度环', 'MPC_JERK_MAX', PX4_MEANING['MPC_JERK_MAX'], jd, defs.get('MPC_JERK_MAX'),
                         'ok',
-                        f'回杆推力斜率中位 {jk.get("slew_med")} /s（理论 {jk.get("expected")} /s，n={jk.get("n")}）'
-                        + (f'，松杆→减速 {jk.get("brake_onset")} s' if jk.get('brake_onset') is not None else '')
-                        + f'（判据 ≤2.0 /s，刹车 ≤0.4 s）'))
+                        f'限值 {_fmt(jd)} 未触限：armed 段 jerk（trajectory_setpoint 加速度差分）'
+                        f'p50={jk.get("p50")}、p95={jk.get("p95")}、p99={jk.get("p99")}、max={jk.get("mx")} m/s³，'
+                        f'触到 0.9×限值占 {jk.get("bind_pct")}%；按 p99 取整后与现值差不到 2.5 → 保持'))
+    elif jk.get('verdict') == 'insufficient':
+        out.append(_row('位置与高度环', 'MPC_JERK_MAX', PX4_MEANING['MPC_JERK_MAX'], jd, defs.get('MPC_JERK_MAX'),
+                        'unjudged',
+                        f'本趟几乎没机动（轨迹水平加速度 ≥2 m/s² 的时间不到 2%；jerk p95={jk.get("p95")}），'
+                        f'测不到 jerk 需求；要判需飞一段带杆量/松杆刹车的定点轨迹'))
+    elif jk.get('verdict') in ('binding', 'near'):
+        out.append(_row('位置与高度环', 'MPC_JERK_MAX', PX4_MEANING['MPC_JERK_MAX'], jd, defs.get('MPC_JERK_MAX'),
+                        'ok',
+                        f'jerk（加速度设定差分）p50={jk.get("p50")}、p95={jk.get("p95")}、p99={jk.get("p99")}、'
+                        f'max={jk.get("mx")} m/s³，触到 0.9×限值占 {jk.get("bind_pct")}% —— '
+                        + ('限值在起作用' if jk.get('verdict') == 'binding' else '限值接近但基本没顶住')))
+    elif jv.get('verdict') == 'ok' and jv.get('slew_med') is not None:
+        out.append(_row('位置与高度环', 'MPC_JERK_MAX', PX4_MEANING['MPC_JERK_MAX'], jd, defs.get('MPC_JERK_MAX'),
+                        'ok',
+                        f'回杆推力斜率中位 {jv.get("slew_med")} /s（理论 {jv.get("expected")} /s，n={jv.get("n")}）'
+                        + (f'，松杆→减速 {jv.get("brake_onset")} s' if jv.get('brake_onset') is not None else '')
+                        + '（判据 ≤2.0 /s，刹车 ≤0.4 s）'))
     else:
         out.append(_row('位置与高度环', 'MPC_JERK_MAX', PX4_MEANING['MPC_JERK_MAX'], jd, defs.get('MPC_JERK_MAX'),
-                        'unjudged', '日志里没有足够的油门回杆/松杆事件（需 ≥4 次）'))
-    # TILT
+                        'unjudged', '日志里没有足够的轨迹/油门回杆事件，判不了 jerk 限值'))
+
+    # ---- TILT（倾角与推力余量，沿用 px4gain.extra） ----
     tm = ex.get('tilt_max')
     for name in ('MPC_MAN_TILT_MAX', 'MPC_TILTMAX_AIR'):
         if tm is None:
             ev = '没有姿态数据'
             st = 'unjudged'
+        elif ex.get('tilt_need_max') is None:
+            ev = (f'实测最大倾角 {tm}°（≤5°：本趟没有大倾角机动），算不出 hover/cos(倾角) 的推力余量；'
+                  f'当前 {_fmt(params.get(name))}（默认 {_fmt(defs.get(name))}）')
+            st = 'unjudged'
         else:
             margin = ex.get('tilt_margin_pct')
-            ev = (f'实测最大倾角 {tm}°；按 hover/cos(倾角) 需推力 {ex.get("tilt_need_max")}，'
-                  f'上限 MPC_THR_MAX={ex.get("thr_max_param")} → 余量 {margin}%（判据 ≥5%）')
+            thr_lim = ex.get('thr_max_param')
+            ev = (f'实测最大倾角 {tm}°；按 hover/cos(倾角) 需推力 {_fmt(ex.get("tilt_need_max"))}，'
+                  f'上限 MPC_THR_MAX={_fmt(thr_lim)} → 余量 {_fmt(margin)}%（判据 ≥5%）')
             st = 'ok' if (margin is not None and margin >= 5) else 'warn'
         out.append(_row('位置与高度环', name, PX4_MEANING.get(name, ''), params.get(name), defs.get(name),
                         st, ev))
@@ -274,12 +333,19 @@ def _px4_hover_rows(s):
     params = s.get('params') or {}
     defs = s.get('defaults') or {}
     mot = s.get('motor') or {}
+    calc = s.get('calc') or {}
+    hv = calc.get('hover') or {}
     sg = _sug(s, 'MPC_THR_HOVER')
     pv = params.get('MPC_THR_HOVER')
     if sg is not None:
         out.append(_row('悬停推力', 'MPC_THR_HOVER', PX4_MEANING['MPC_THR_HOVER'], pv, defs.get('MPC_THR_HOVER'),
                         'warn', sg.get('reason', ''), suggested=_fmt(sg.get('suggested')),
                         confidence=sg.get('confidence', '低'), fallback='EKF 有效后自动接管，可不动'))
+    elif hv and hv.get('measured') is not None:
+        out.append(_row('悬停推力', 'MPC_THR_HOVER', PX4_MEANING['MPC_THR_HOVER'], pv, defs.get('MPC_THR_HOVER'),
+                        'ok', f'悬停推力实测：EKF 估计 {_fmt(hv.get("he"))}、推力设定悬停中位 {_fmt(hv.get("tsp"))}、'
+                              f'四路电机均值中位 {_fmt(hv.get("motor"))} → 中位 {hv["measured"]:.3f}，'
+                              f'与参数差 ≤0.03（v1.18 由 hover_thrust_estimate 接管，参数只是初值）'))
     elif mot.get('hover_throttle'):
         out.append(_row('悬停推力', 'MPC_THR_HOVER', PX4_MEANING['MPC_THR_HOVER'], pv, defs.get('MPC_THR_HOVER'),
                         'ok', f'实测悬停推力 {mot.get("hover_throttle"):.3f} 与参数差 ≤0.04'))
@@ -338,58 +404,127 @@ def _px4_filter_rows(s):
     vib = s.get('vibration') or {}
     gfft = vib.get('frequency') or {}
     hz = gfft.get('hz')
+    calc = s.get('calc') or {}
+    fc = calc.get('filters') or {}
+    bands = fc.get('bands') or []
     fft_txt = (f'sensor_gyro_fft：{gfft.get("n")} 个采样（采样率 {gfft.get("sample_rate_hz", 0):.0f} Hz），'
                f'主峰 {hz:.0f} Hz（各轴 {gfft.get("axis_hz")}）、SNR {gfft.get("snr_db")} dB'
                if hz else 'sensor_gyro_fft：没有（IMU_GYRO_FFT_EN 没开或日志里没写）')
+    band_txt = ''
+    if bands:
+        band_txt = '；峰簇：' + '、'.join(
+            f'{b["hz"]:.0f} Hz（p5–p95 {b["p5"]:.0f}–{b["p95"]:.0f}，占总峰 {100 * b["share"]:.0f}%'
+            + (f'，{b["by"]} 覆盖' if b.get('by') else '，未覆盖') + '）' for b in bands[:3])
+
+    def _add(name, status, ev, sug=None, conf='', fallback=''):
+        out.append(_row('滤波', name, PX4_MEANING.get(name, ''), params.get(name), defs.get(name),
+                        status, ev, suggested='' if sug is None else _fmt(sug), confidence=conf,
+                        fallback=fallback))
+
     # ---- 在机 FFT 开关 ----
     fe = params.get('IMU_GYRO_FFT_EN')
     if gfft.get('n'):
-        out.append(_row('滤波', 'IMU_GYRO_FFT_EN', PX4_MEANING.get('IMU_GYRO_FFT_EN', ''), fe,
-                        defs.get('IMU_GYRO_FFT_EN'), 'ok',
-                        f'在跑：{fft_txt}'))
+        _add('IMU_GYRO_FFT_EN', 'ok', f'在跑：{fft_txt}')
     else:
-        out.append(_row('滤波', 'IMU_GYRO_FFT_EN', PX4_MEANING.get('IMU_GYRO_FFT_EN', ''), fe,
-                        defs.get('IMU_GYRO_FFT_EN'), 'warn' if fe is not None and int(fe or 0) == 0 else 'unjudged',
-                        '日志里没有 sensor_gyro_fft：IMU_GYRO_FFT_EN 关着或没写这个数据集；'
-                        '开着它才有峰频，动态陷波也靠它找峰'))
-    # ---- 陷波（有在机 FFT 峰频就能判） ----
-    sg = _sug(s, 'IMU_GYRO_DNF_EN')
+        _add('IMU_GYRO_FFT_EN', 'warn' if fe is not None and int(fe or 0) == 0 else 'unjudged',
+             '日志里没有 sensor_gyro_fft：IMU_GYRO_FFT_EN 关着或没写这个数据集；开着它才有峰频，动态陷波也靠它找峰')
+
+    # ---- 陷波：由 px4calc.filters 决定走静态 / 动态 / 已覆盖 / 不必加 NF1 ----
+    verdict = fc.get('verdict') or ('no_fft' if not hz else '')
+    notes = '；'.join(fc.get('notes') or [])
     dnf = params.get('IMU_GYRO_DNF_EN')
     nf0 = params.get('IMU_GYRO_NF0_FRQ')
-    if sg is not None:
-        out.append(_row('滤波', 'IMU_GYRO_DNF_EN', PX4_MEANING.get('IMU_GYRO_DNF_EN', ''),
-                        dnf, defs.get('IMU_GYRO_DNF_EN'), 'adjust',
-                        sg.get('reason', '') + '。' + fft_txt,
-                        suggested=_fmt(sg.get('suggested')), confidence=sg.get('confidence', '高'),
-                        fallback=f'不想用动态陷波：静态 IMU_GYRO_NF0_FRQ={hz:.0f}、NF0_BW=25 也等效'
-                                 if hz else ''))
-        # 走动态陷波时，静态那两条不用动
-        _emit(out, '滤波', ('IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW'), params, defs, 'na',
-              f'这次建议走动态陷波（DNF_EN 0→2），静态陷波这两格不用动；'
-              f'退路：IMU_GYRO_NF0_FRQ={hz:.0f} Hz、IMU_GYRO_NF0_BW=25 Hz（静态等效）')
-    elif not hz:
-        _emit(out, '滤波', ('IMU_GYRO_DNF_EN', 'IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW'), params, defs,
-              'unjudged', '日志里没有 sensor_gyro_fft 也没有高频陀螺，定不了谐振频率，陷波无从下手')
+    if verdict == 'suggest_dnf':
+        sg_ = _sug(s, 'IMU_GYRO_DNF_EN')
+        if sg_ is not None:
+            _add('IMU_GYRO_DNF_EN', 'adjust', sg_.get('reason', '') + band_txt, sg_.get('suggested'),
+                 sg_.get('confidence', '高'),
+                 fallback=f'不想用动态：静态 IMU_GYRO_NF0_FRQ={hz:.0f}、NF0_BW=25 也等效' if hz else '')
+        else:
+            _add('IMU_GYRO_DNF_EN', 'ok', '已开动态陷波' + band_txt)
+        _emit(out, '滤波', ('IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW', 'IMU_GYRO_NF1_FRQ', 'IMU_GYRO_NF1_BW'),
+              params, defs, 'na', '这次建议走动态陷波（DNF_EN 0→2），静态陷波这几格不用动')
+    elif verdict == 'suggest_static':
+        g_ = _sug(s, 'IMU_GYRO_NF0_FRQ') or _sug(s, 'IMU_GYRO_NF0_BW')
+        _add('IMU_GYRO_DNF_EN', 'na',
+             f'这次走静态陷波（峰稳定，但 FFT 有效峰占比/SNR 对动态跟踪不算宽裕）；IMU_GYRO_DNF_EN 保持 '
+             f'{_fmt(dnf)}。' + ((g_ or {}).get('reason', '')) + band_txt,
+             fallback='以后换桨 / 转速范围变化大再考虑 DNF_EN=2（位掩码 bit1=在机 FFT）')
+        band_txt_p = band_txt.replace('，未覆盖）', '，将由 NF0 覆盖）', 1)
+        for nm in ('IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW', 'IMU_GYRO_NF1_FRQ', 'IMU_GYRO_NF1_BW'):
+            sg_ = _sug(s, nm)
+            if sg_ is not None:
+                _add(nm, 'adjust', sg_.get('reason', '') + '；' + band_txt_p.lstrip('；'), sg_.get('suggested'),
+                     sg_.get('confidence', '高'))
+            elif nm.startswith('IMU_GYRO_NF0'):
+                _add(nm, 'ok', '本趟取值与建议一致' + band_txt_p)
+            elif float(params.get('IMU_GYRO_NF1_FRQ') or 0) > 0:
+                _add(nm, 'ok', '已开' + band_txt_p)
+            else:
+                _add(nm, 'ok', '未启用（本次只治主峰簇，次峰簇要不要加 NF1 需高率陀螺确认能量）' + band_txt_p)
+    elif verdict in ('covered', 'ok_secondary_weak', 'secondary_unknown', 'secondary_uncovered', 'dnf_on', 'ok'):
+        on = (dnf is not None and int(dnf or 0) != 0) or (nf0 is not None and float(nf0 or 0) > 0)
+        ev = (f'IMU_GYRO_DNF_EN={_fmt(dnf)}、NF0={_fmt(params.get("IMU_GYRO_NF0_FRQ"))}/'
+              f'{_fmt(params.get("IMU_GYRO_NF0_BW"))}、NF1={_fmt(params.get("IMU_GYRO_NF1_FRQ"))}/'
+              f'{_fmt(params.get("IMU_GYRO_NF1_BW"))}' + band_txt
+              + ((f'；{notes}') if notes else ''))
+        _add('IMU_GYRO_DNF_EN', 'ok' if on else 'warn', ev)
+        cov0 = any(b.get('by') == 'NF0' for b in bands)
+        main = bands[0] if bands else None
+        cov0_main = bool(main and main.get('by') == 'NF0')
+        c0 = next((b for b in bands if b.get('by') == 'NF0'), None)
+        if cov0_main:
+            nf0_txt = '已开、覆盖主峰簇'
+        elif cov0:
+            nf0_txt = (f'已开、覆盖 {c0["hz"]:.0f} Hz 簇（{100 * c0["share"]:.0f}%）；'
+                       f'主峰簇 {main["hz"]:.0f} Hz（{100 * main["share"]:.0f}%）未覆盖'
+                       + (f'，陷波后高率陀螺在该频点仅 {main["amp_post"]:.2f} deg/s（噪声量级）→ 不必加 NF1'
+                          if main.get('amp_post') is not None else '，缺高率陀螺判不了要不要加 NF1'))
+        else:
+            nf0_txt = '已开' if (nf0 and float(nf0) > 0) else '未开'
+        for nm in ('IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW'):
+            _add(nm, 'ok' if (cov0 or (nf0 and float(nf0) > 0)) else 'warn', nf0_txt + band_txt)
+        cov1 = any(b.get('by') == 'NF1' for b in bands)
+        for nm in ('IMU_GYRO_NF1_FRQ', 'IMU_GYRO_NF1_BW'):
+            if float(params.get('IMU_GYRO_NF1_FRQ') or 0) > 0:
+                _add(nm, 'ok', ('已开、覆盖第二个峰簇' if cov1 else '已开') + band_txt)
+            else:
+                _add(nm, 'ok', '未启用：' + (notes or '没有需要 NF1 的未覆盖峰簇') + band_txt)
+    elif verdict == 'suggest_nf1':
+        _add('IMU_GYRO_DNF_EN', 'ok',
+             f'IMU_GYRO_DNF_EN={_fmt(dnf)}、NF0={_fmt(nf0)} 已覆盖主峰簇；另有未覆盖峰簇' + band_txt)
+        for nm in ('IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW'):
+            _add(nm, 'ok', '已覆盖主峰簇' + band_txt)
+        for nm in ('IMU_GYRO_NF1_FRQ', 'IMU_GYRO_NF1_BW'):
+            sg_ = _sug(s, nm)
+            if sg_ is not None:
+                _add(nm, 'adjust', sg_.get('reason', '') + band_txt, sg_.get('suggested'),
+                     sg_.get('confidence', '中'))
+            else:
+                _add(nm, 'ok', '已开' + band_txt)
     else:
-        on = (dnf is not None and int(dnf) != 0) or (nf0 is not None and float(nf0 or 0) > 0)
-        ev = f'{fft_txt}；IMU_GYRO_DNF_EN={_fmt(dnf)}、IMU_GYRO_NF0_FRQ={_fmt(nf0)}'
-        out.append(_row('滤波', 'IMU_GYRO_DNF_EN', PX4_MEANING.get('IMU_GYRO_DNF_EN', ''), dnf,
-                        defs.get('IMU_GYRO_DNF_EN'), 'ok' if on else 'warn', ev,
-                        suggested='' if on else f'开动态陷波 DNF_EN 0→2，或静态 NF0_FRQ={hz:.0f}、NF0_BW=25'))
-        _emit(out, '滤波', ('IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW'), params, defs, 'ok' if on else 'warn',
-              ev, suggested='' if on else f'NF0_FRQ={hz:.0f}、NF0_BW=25')
-    # ---- 总低通：需要原始高频 PSD 才判 ----
+        _emit(out, '滤波', ('IMU_GYRO_DNF_EN', 'IMU_GYRO_NF0_FRQ', 'IMU_GYRO_NF0_BW',
+                            'IMU_GYRO_NF1_FRQ', 'IMU_GYRO_NF1_BW'), params, defs,
+              'unjudged', '日志里没有 sensor_gyro_fft 也没有高率陀螺，定不了谐振频率，陷波无从下手')
+
+    # ---- 总低通：有高率陀螺时由 px4calc.filters 算衰减/相位代价；否则照旧「未判」 ----
+    ci = fc.get('cutoff_info') or {}
     for name in ('IMU_GYRO_CUTOFF', 'IMU_DGYRO_CUTOFF'):
-        out.append(_row('滤波', name, PX4_MEANING.get(name, ''), params.get(name), defs.get(name),
-                        'unjudged',
-                        '截止频率是否合适要看原始高频 PSD（log 里的 sensor_combined 只有 200 Hz）；'
-                        + (f'本日志有在机 FFT 峰频 {hz:.0f} Hz 可作旁证，但 PSD 才定得了截止频率。'
-                           if hz else '本日志既没有高频 IMU 也没有 sensor_gyro_fft。')
-                        + f'当前 {_fmt(params.get(name))} Hz（默认 {_fmt(defs.get(name))}）'))
+        cur_v, dflt = params.get(name), defs.get(name)
+        if name == 'IMU_GYRO_CUTOFF' and ci and ci.get('verdict') in ('keep', 'ok', 'lower'):
+            v = ci.get('verdict')
+            _add(name, 'ok' if v in ('keep', 'ok') else 'warn', ci.get('note', ''),
+                 ci.get('suggested') if v == 'lower' else None, conf='低' if v == 'lower' else '')
+        elif name == 'IMU_GYRO_CUTOFF' and ci and ci.get('note'):
+            _add(name, 'unjudged', ci.get('note', ''))
+        else:
+            _add(name, 'unjudged',
+                 '截止频率是否合适要看原始高频 PSD（log 里的 sensor_combined 只有 200 Hz）；'
+                 + (f'本日志有在机 FFT 峰频 {hz:.0f} Hz 可作旁证，但 PSD 才定得了截止频率。' if hz else
+                    '本日志既没有高频 IMU 也没有 sensor_gyro_fft。')
+                 + f'当前 {_fmt(cur_v)} Hz（默认 {_fmt(dflt)}）')
     return out
 
-
-# ═══════════════════════════ ArduPilot ═══════════════════════════
 
 AP_MEANING = {
     'ATC_RAT_RLL_P': '横滚速率环 P（s/rad）。',

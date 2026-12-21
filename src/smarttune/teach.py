@@ -726,6 +726,17 @@ def p_vibration(c):
             ('橙区' if p95 is not None and float(p95) > lo else '绿区'))
     gfft = vib.get('frequency') or {}
     reg = vib.get('regularity') or {}
+    calc = c.s.get('calc') or {}
+    fc = calc.get('filters') or {}
+    par = c.s.get('params') or {}
+    _nf0 = float(par.get('IMU_GYRO_NF0_FRQ') or 0)
+    _nf1 = float(par.get('IMU_GYRO_NF1_FRQ') or 0)
+    _dnf = int(par.get('IMU_GYRO_DNF_EN') or 0)
+    notch_on = _dnf != 0 or _nf0 > 0 or _nf1 > 0
+    on_txt = '、'.join([x for x in (f'DNF_EN={_dnf}' if _dnf else '',
+                                     f'NF0={_nf0:g} Hz' if _nf0 > 0 else '',
+                                     f'NF1={_nf1:g} Hz' if _nf1 > 0 else '') if x]) or '未开'
+    bands = fc.get('bands') or []
     rows = [
         (f'最差 IMU{inst}：p95 = {p95} m/s²，最大 {mx}；三颗 IMU 的 p95 = ' + ' / '.join(f'{v:.1f}' for v in vals),
          'p95 的意思是「95% 的时间都低于这个值」，也就是「平时的天花板」。'
@@ -740,16 +751,36 @@ def p_vibration(c):
          '这两条线是官方 Flight Review 页面画在振动图上的（<code>configured_plots.py</code>：4.905 / 9.81）。'
          'PX4 官方文档没有给过「超过多少不能飞」的数字，只说「偏低总比偏高好、区间很宽」——'
          '所以红区不是「不能飞」，是「这台机现在别指望把 PID 调紧，先把振源处理掉」。'
-         + ('本趟已在红区：先看下面的陀螺峰频并开陷波（参数体检里的 IMU_GYRO_DNF_EN）。'
+         + (('本趟已在红区：陀螺陷波已开（' + on_txt + '），但 accel_vibration_metric 是加速度计侧指标、'
+             '陀螺陷波降不了它 → 接下来靠桨动平衡/电机轴承/机架螺丝与减震。'
+             if notch_on else
+             '本趟已在红区：先看下面的陀螺峰簇，按参数体检的建议开陷波（静态 NF0_FRQ 或动态 IMU_GYRO_DNF_EN）。')
             if zone == '红区' else ''),
          'ok' if ok else 'warn'),
     ]
     if gfft.get('hz'):
-        rows.append((f'在机 FFT 主峰：{gfft["hz"]:.0f} Hz（各轴 {gfft["axis_hz"]}），SNR {gfft["snr_db"]} dB',
-                     '这是飞控自己做的 FFT（<code>sensor_gyro_fft</code>，只在 IMU_GYRO_FFT_EN=1 时写）。'
-                     '日志里的 sensor_combined 只有 200 Hz，100 Hz 以上的谐振在那上面全是混叠，'
-                     '只有这条能看到桨频峰。峰值频率就是陷波该对准的频率（IMU_GYRO_DNF_EN 或用静态 NF0_FRQ）。',
-                     'warn' if zone != '绿区' else 'info'))
+        if len(bands) > 1:
+            _lab = ('在机 FFT 峰簇：' + '、'.join(
+                f'{b["hz"]:.0f} Hz（{100 * b["share"]:.0f}%' + (f'，{b["by"]} 覆盖' if b.get('by') else '，未覆盖') + '）'
+                for b in bands[:3]) + f'；SNR 中位 {gfft["snr_db"]} dB')
+        else:
+            _lab = f'在机 FFT 主峰：{gfft["hz"]:.0f} Hz（各轴 {gfft["axis_hz"]}），SNR {gfft["snr_db"]} dB'
+        _read = ('这是飞控自己做的 FFT（<code>sensor_gyro_fft</code>，只在 IMU_GYRO_FFT_EN=1 时写）。'
+                 '日志里的 sensor_combined 只有 200 Hz，100 Hz 以上的谐振在那上面全是混叠，'
+                 '只有这条能看到桨频峰。峰值频率就是陷波该对准的频率（IMU_GYRO_DNF_EN 或用静态 NF0_FRQ）。')
+        if fc.get('verdict') == 'ok_secondary_weak':
+            _wk = next((b for b in bands if b.get('by') is None and b.get('amp_post') is not None), None)
+            _cov = next((b for b in bands if b.get('by') == 'NF0'), None)
+            _read += (f' 本趟：NF0={_nf0:g} Hz 已覆盖 {_cov["hz"]:.0f} Hz 簇（{100 * _cov["share"]:.0f}%）'
+                      if _cov else ' 本趟：陷波已开')
+            if _wk:
+                _read += (f'；占比最大但没被覆盖的 {_wk["hz"]:.0f} Hz 簇，在陷波后的高率陀螺上只剩 '
+                          f'{_wk["amp_post"]:.2f} deg/s（控制噪声量级）→ 不必加 NF1，陀螺陷波这块不用再动。')
+            if zone == '红区':
+                _read += ' 振动红线是加速度计侧的事，靠桨/轴承/螺丝/减震压。'
+        elif notch_on:
+            _read += f' 本趟陷波已开（{on_txt}），这一格不用再动。'
+        rows.append((_lab, _read, 'warn' if (zone != '绿区' and not notch_on) else ('info' if zone == '绿区' else 'ok')))
     if reg.get('drop'):
         _slow = (f'、{100 * reg.get("slow_frac", 0):.0f}% 的间隔 >{1.5 * reg["p50_ms"]:.1f} ms'
                  if reg.get('p95_ms', 0) > 1.5 * reg['p50_ms'] else '')

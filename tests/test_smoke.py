@@ -96,10 +96,22 @@ class TestPx4Log(unittest.TestCase):
         self.assertGreater(vib['by_imu']['2']['p95'], 9.81)
         gate = {c['name']: c for c in s['checks']}
         self.assertEqual(gate['加速度振动指标 p95（最差 IMU2）']['level'], 'fail')
-        # 在机 FFT：sensor_gyro_fft 有峰频 → 陷波关着就判「建议调整」
+        # 在机 FFT：sensor_gyro_fft 有峰频 → 陷波没开必须给出建议：
+        # FFT 有效峰占比/SNR 不宽裕时走静态（NF0 adjust、DNF na），宽裕时才走动态（DNF adjust）
         self.assertIsNotNone(vib.get('frequency'))
         self.assertGreater(vib['frequency']['hz'], 50)
-        self.assertEqual(by['IMU_GYRO_DNF_EN']['status'], 'adjust')
+        dnf_on = by['IMU_GYRO_DNF_EN']['status'] == 'adjust'
+        nf0_on = by['IMU_GYRO_NF0_FRQ']['status'] == 'adjust'
+        self.assertTrue(dnf_on or nf0_on, (by['IMU_GYRO_DNF_EN']['status'], by['IMU_GYRO_NF0_FRQ']['status']))
+        self.assertNotEqual(by['IMU_GYRO_DNF_EN']['status'], 'na' if dnf_on else 'adjust')
+        # 算参数模块：峰簇/有效峰占比/带宽/倾角上限都要有结果
+        fc = (s.get('calc') or {}).get('filters') or {}
+        self.assertTrue(fc.get('bands'))
+        self.assertIsNotNone(fc.get('valid_frac'))
+        ahc = (s.get('calc') or {}).get('acc_hor') or {}
+        self.assertGreater(ahc.get('limit'), 0)
+        jkc = (s.get('calc') or {}).get('jerk') or {}
+        self.assertIn('verdict', jkc)
         # 振动红区时不给 PID 增益建议
         self.assertFalse([g for g in s['suggestions'] if g['param'].startswith('MC_ROLLRATE')])
         # 采样规整度 + EKF 重置计数进了质量门
@@ -349,6 +361,104 @@ class TestOnLog(unittest.TestCase):
             self.assertTrue(os.path.getsize(out) > 10000)
             with open(os.path.join(d, 's.json'), encoding='utf-8') as f:
                 self.assertIn('meta', json.load(f))
+
+
+class TestPx4Calc(unittest.TestCase):
+    """px4calc 的纯函数 / 规则层单测（不依赖日志文件）。"""
+
+    def test_fft_bands_splits_two_modes(self):
+        from smarttune import px4calc  # noqa: F401  (确保模块可导入)
+        from smarttune.px4log import _fft_bands
+        rng = np.random.default_rng(0)
+        F = np.concatenate([rng.normal(141.0, 2.0, 600), rng.normal(77.0, 2.0, 300)])
+        F = np.clip(F, 20, 160)
+        S = np.full(len(F), 11.0)
+        bands = _fft_bands(F, S)
+        self.assertGreaterEqual(len(bands), 2)
+        self.assertAlmostEqual(bands[0]['hz'], 141.0, delta=2.0)   # 主峰按占比排第一
+        self.assertAlmostEqual(bands[1]['hz'], 77.0, delta=2.0)
+        self.assertAlmostEqual(bands[0]['share'] + bands[1]['share'], 1.0, delta=0.05)
+        self.assertLess(bands[0]['p5'], bands[0]['hz'])
+        self.assertGreater(bands[0]['p95'], bands[0]['hz'])
+
+    def test_butter2_numbers(self):
+        from smarttune import px4calc
+        att40, _ = px4calc._butter2(143.0, 40.0)
+        att30, _ = px4calc._butter2(143.0, 30.0)
+        self.assertAlmostEqual(att40, -22.0, delta=0.5)
+        self.assertLess(att30, att40 - 3.0)                      # 降截止确实多压
+        a10, p10 = px4calc._butter2(10.0, 40.0)
+        self.assertAlmostEqual(a10, -0.017, delta=0.01)
+        self.assertAlmostEqual(p10, -20.7, delta=1.0)
+
+    def test_acc_hor_and_jerk_rules(self):
+        from types import SimpleNamespace
+        from smarttune import px4calc
+        n = 400
+        t = np.arange(n) / 5.0                                   # 5 Hz 轨迹点
+        a = np.zeros(n)
+        # 梯形：4 步升到 g·tan30°(5.66) 并继续升到 10 倍，再对称降回 → 相邻差分 jerk≈28.3 m/s³
+        a[100:110] = np.arange(1, 11) * 5.66
+        a[110:120] = np.arange(10, 0, -1) * 5.66
+        acc = np.stack([a, np.zeros(n), np.zeros(n)], axis=1)
+        ds = {'armed': {'timestamp': np.array([0.0, 1e9]), 'armed': np.array([1.0, 1.0])},
+              'trajectory_setpoint': {'timestamp': t * 1e6,
+                                      'acceleration[0]': acc[:, 0], 'acceleration[1]': acc[:, 1],
+                                      'acceleration[2]': acc[:, 2]}}
+        log = SimpleNamespace(parm={'MPC_ACC_HOR': 8.0, 'MPC_TILTMAX_AIR': 30.0, 'MPC_JERK_MAX': 35.0,
+                                    'MPC_POS_MODE': 4, 'MPC_ACC_HOR_MAX': 8.0},
+                              ds=ds)
+        sugs, info = px4calc.compute(log)
+        by = {g['param']: g for g in sugs}
+        self.assertEqual(by['MPC_ACC_HOR']['suggested'], 5.0)
+        self.assertTrue(by['MPC_ACC_HOR']['confidence'] == '高')
+        self.assertAlmostEqual(info['acc_hor']['limit'], 5.66, delta=0.02)
+        self.assertGreater(info['acc_hor']['clamp_pct'], 3.0)
+        self.assertIn('MPC_JERK_MAX', by)                        # 阶跃 5.66×5 Hz → jerk 28.3 → 取整 30
+        self.assertEqual(by['MPC_JERK_MAX']['suggested'], 30.0)
+        self.assertEqual(by['MPC_ACC_HOR_MAX']['suggested'], 5.0)
+
+    def test_nf0_row_not_claiming_main_band_when_uncovered(self):
+        """主峰簇（占比最大）没被 NF0 覆盖时，参数行不能说「覆盖主峰簇」。"""
+        from smarttune import paramcheck
+        s = {'params': {'IMU_GYRO_FFT_EN': 1, 'IMU_GYRO_DNF_EN': 0, 'IMU_GYRO_NF0_FRQ': 140.0,
+                        'IMU_GYRO_NF0_BW': 25.0, 'IMU_GYRO_NF1_FRQ': 0.0, 'IMU_GYRO_NF1_BW': 20.0,
+                        'IMU_GYRO_CUTOFF': 40.0, 'IMU_DGYRO_CUTOFF': 20.0},
+             'defaults': {},
+             'vibration': {'frequency': {'n': 877, 'hz': 75.7, 'axis_hz': [74.6, 142.9, 78.0],
+                                         'snr_db': 12.1, 'sample_rate_hz': 8016}},
+             'calc': {'filters': {'verdict': 'ok_secondary_weak', 'valid_frac': 0.948, 'notes': [],
+                                  'cutoff_info': {},
+                                  'bands': [{'hz': 75.7, 'p5': 70.6, 'p95': 78.8, 'share': 0.50,
+                                             'snr': 11.5, 'by': None, 'amp_post': 0.02},
+                                            {'hz': 143.3, 'p5': 139.7, 'p95': 146.5, 'share': 0.29,
+                                             'snr': 16.8, 'by': 'NF0', 'amp_post': None}]}}}
+        rows = paramcheck._px4_filter_rows(s)
+        r0 = next(r for r in rows if r['name'] == 'IMU_GYRO_NF0_FRQ')
+        self.assertNotIn('已开、覆盖主峰簇', r0['evidence'])
+        self.assertIn('主峰簇 76 Hz（50%）未覆盖', r0['evidence'])
+        self.assertIn('0.02 deg/s', r0['evidence'])
+
+    def test_ap_meaning_table_present(self):
+        """paramcheck.AP_MEANING 不能丢（删了 AP 日志参数体检会 NameError）。"""
+        from smarttune import paramcheck
+        self.assertIn('MOT_THST_HOVER', paramcheck.AP_MEANING)
+        self.assertIn('ATC_RAT_RLL_P', paramcheck.AP_MEANING)
+
+    def test_tilt_rows_no_none_when_no_large_tilt(self):
+        """最大倾角 ≤5° 时推力余量算不出，参数行不能印出 None。"""
+        from smarttune import paramcheck
+        s = {'params': {'MPC_ACC_HOR': 8.0, 'MPC_ACC_HOR_MAX': 8.0, 'MPC_TILTMAX_AIR': 30.0,
+                        'MPC_MAN_TILT_MAX': 35.0, 'MPC_JERK_MAX': 35.0, 'MPC_POS_MODE': 4.0},
+             'defaults': {}, 'calc': {},
+             'gain_analysis': {'extra': {'tilt_max': 4.5, 'tilt_limit_air': 30.0,
+                                         'tilt_limit_man': 35.0, 'thrust_max': 0.641,
+                                         'tilt_need_max': None}}}
+        rows = paramcheck._px4_pos_rows(s)
+        for r in rows:
+            self.assertNotIn('None', str(r.get('evidence')))
+        r = next(r for r in rows if r['name'] == 'MPC_TILTMAX_AIR')
+        self.assertEqual(r['status'], 'unjudged')
 
 
 if __name__ == '__main__':

@@ -110,6 +110,55 @@ def _runs(ts, flags):
     return out
 
 
+def _fft_bands(F, S):
+    """把有效峰频聚成若干峰簇（share/hz/p5/p95/snr）。F/S 为空返回 []。"""
+    if len(F) < 10:
+        return []
+    F = np.asarray(F, float)
+    S = np.asarray(S, float)
+    lo, hi = float(F.min()), float(F.max())
+    if hi - lo < 6.0:
+        return [dict(hz=round(float(np.median(F)), 1), p5=round(float(np.percentile(F, 5)), 1),
+                     p95=round(float(np.percentile(F, 95)), 1), share=1.0,
+                     snr=round(float(np.median(S)), 1))]
+    binw = 2.0
+    edges = np.arange(lo - binw, hi + 2 * binw, binw)
+    hist, _ = np.histogram(F, bins=edges)
+    sm = np.convolve(hist.astype(float), np.array([0.25, 0.5, 0.25]), mode='same')
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    cand = [i for i in range(1, len(sm) - 1) if sm[i] >= sm[i - 1] and sm[i] >= sm[i + 1] and sm[i] > 0]
+    cand.sort(key=lambda i: -sm[i])
+    peaks = []
+    for i in cand:
+        f = float(centers[i])
+        if all(abs(f - p) >= 12.0 for p in peaks):
+            peaks.append(f)
+        if len(peaks) >= 5:
+            break
+    assign = np.full(len(F), -1)
+    for j, p in enumerate(peaks):
+        tol = max(8.0, 0.07 * p)
+        m = (np.abs(F - p) <= tol) & (assign < 0)
+        assign[m] = j
+    bands = []
+    for j, p in enumerate(peaks):
+        m = assign == j
+        if m.sum() < max(5, 0.03 * len(F)):
+            continue
+        fv, sv = F[m], S[m]
+        bands.append(dict(hz=round(float(np.median(fv)), 1),
+                          p5=round(float(np.percentile(fv, 5)), 1),
+                          p95=round(float(np.percentile(fv, 95)), 1),
+                          share=round(float(m.sum() / len(F)), 2),
+                          snr=round(float(np.median(sv)), 1)))
+    bands.sort(key=lambda b: -b['share'])
+    if not bands:
+        bands = [dict(hz=round(float(np.median(F)), 1), p5=round(float(np.percentile(F, 5)), 1),
+                      p95=round(float(np.percentile(F, 95)), 1), share=1.0,
+                      snr=round(float(np.median(S)), 1))]
+    return bands
+
+
 def gyro_fft_summary(u):
     """sensor_gyro_fft 的峰频 / SNR 汇总。
 
@@ -125,22 +174,37 @@ def gyro_fft_summary(u):
     if not d or not len(d.get('timestamp', [])):
         return None
     n = len(d['timestamp'])
-    freqs, snrs = [], []
+    freqs, snrs, allf, alls = [], [], [], []
+    n_sample = 0
     for ax in 'xyz':
         k, ks = f'peak_frequencies_{ax}[0]', f'peak_snr_{ax}[0]'
         if k not in d:
             continue
         f = np.asarray(d[k], float)
         sr = np.asarray(d.get(ks, np.ones(n)), float)
+        n_sample += n
         m = (f > 1.0) & (sr >= 6.0)
+        m &= np.isfinite(f) & np.isfinite(sr)
+        allf.append(f[m])
+        alls.append(sr[m])
         if m.sum() >= max(5, n // 20):
             freqs.append(float(np.median(f[m])))
             snrs.append(float(np.median(sr[m])))
     if not freqs:
         return None
+    # ---- 峰频聚类：所有轴的有效峰合在一起，2 Hz 直方图 + 平滑找峰，再归簇 ----
+    # （同一架机可能同时有 ~77 Hz 与 ~142 Hz 两个家族，各轴主峰不同→只看各轴中位会误判）
+    F = np.concatenate(allf) if allf else np.zeros(0)
+    S = np.concatenate(alls) if alls else np.zeros(0)
+    band_list = _fft_bands(F, S)
+    if not band_list:
+        return None
+    hz_dom = band_list[0]['hz'] if band_list else float(np.median(freqs))
     return dict(n=int(n), axis_hz=[round(x, 1) for x in freqs],
-                hz=round(float(np.median(freqs)), 1),
-                snr_db=round(float(np.median(snrs)), 1),
+                hz=round(float(hz_dom), 1),
+                bands=band_list,
+                valid_frac=round(float(len(F) / max(n_sample, 1)), 3),
+                snr_db=round(float(np.median(S)) if len(S) else float(np.median(snrs)), 1),
                 sample_rate_hz=round(float(np.median(np.asarray(d.get('sensor_sample_rate_hz', [0]), float)))),
                 resolution_hz=round(float(np.median(np.asarray(d.get('resolution_hz', [0]), float))), 2))
 
@@ -326,7 +390,8 @@ class Log:
                    'vehicle_local_position_setpoint', 'failsafe_flags',
                    'manual_control_setpoint', 'rate_ctrl_status',
                    'autotune_attitude_control_status', 'vehicle_thrust_setpoint',
-                   'trajectory_setpoint', 'vehicle_land_detected', 'vehicle_attitude'):
+                   'trajectory_setpoint', 'vehicle_land_detected', 'vehicle_attitude',
+                   'vehicle_angular_velocity'):
             d = _ds(u, nm)
             if d is not None:
                 self.ds[nm] = d
@@ -630,6 +695,7 @@ def audit(log, th, defs):
 
 def suggestions(log, th, vib, mot, att, rate, prev=None, defs=None, ranges=None, pm_version='', delay=None):
     from .analyze import vib_worst, vib_inst
+    from . import px4calc
     p = log.parm
     out = []
     vw = vib_worst(vib)
@@ -640,40 +706,30 @@ def suggestions(log, th, vib, mot, att, rate, prev=None, defs=None, ranges=None,
                         reason=f'振动指标 p95 {vw["p95"][2]:.1f} m/s²（最差 IMU{vib_inst(vib)}，'
                                f'阈值 {th["vibe_warn"]:g}）、削顶 {vw["clip_sum"]} 次；'
                                f'先把陷波/桨/电机/减震处理好再谈增益', confidence='高'))
-    # 陀螺陷波：在机 FFT 看到峰，但陷波关着 → 这是治振动最直接的一格
-    gfft = log.ds.get('gyro_fft')
-    if gfft and gfft.get('hz') and p.get('IMU_GYRO_DNF_EN', 0) is not None \
-            and int(p.get('IMU_GYRO_DNF_EN', 0)) == 0 and not p.get('IMU_GYRO_NF0_FRQ', 0):
-        out.append(dict(param='IMU_GYRO_DNF_EN', current=float(p.get('IMU_GYRO_DNF_EN', 0)), suggested=2,
-                        reason=f'sensor_gyro_fft（{gfft["n"]} 个采样，采样率 {gfft["sample_rate_hz"]:.0f} Hz）'
-                               f'主峰 {gfft["hz"]:.0f} Hz（各轴 {gfft["axis_hz"]}）、SNR {gfft["snr_db"]:.0f} dB；'
-                               f'而 IMU_GYRO_DNF_EN=0、IMU_GYRO_NF0_FRQ=0 —— 陷波一个都没开，'
-                               f'这根谐振原样进了速率环。建议 0→2（位掩码：bit1=用在机 FFT 找峰；'
-                               f'bit0=ESC 转速，本机 [dshot] No channels configured 用不了）；'
-                               f'不想用动态的话静态陷波 IMU_GYRO_NF0_FRQ={gfft["hz"]:.0f}、NF0_BW=25 也等效，'
-                               f'但动态会跟着桨速走', confidence='高'))
+    # ---- 数据驱动「算参数」：MPC_ACC_HOR / MPC_JERK_MAX / MPC_THR_HOVER / 陷波 ----
+    csug, cinfo = px4calc.compute(log, vib=vib, mot=mot)
+    log._calc_info = cinfo
+    out.extend(csug)
     # 实测悬停推力（四路电机 control 均值中位）留给 px4gain 的 jerk 换算用
     if vib is not None and (mot or {}).get('hover_throttle'):
         log._hover_meas = mot['hover_throttle']
     # 速率环增益校核：辨识 → 模型设计 → （有则）autotune 校核
     sugs, info = gain_check(log, th, vib, rate, delay)
     log._gain_info = info
-    out.extend(sugs)
-    hov = p.get('MPC_THR_HOVER')
-    he = log.hover_estimate()
-    real = (mot or {}).get('hover_throttle')
-    if hov and real and abs(real - hov) > 0.04:
-        # v1.18：EKF 的 hover_thrust_estimate 有效后 mc_pos_control 直接拿它当悬停推力
-        #（MulticopterPositionControl.cpp 里 _hover_thrust_estimate_sub → _control.updateHoverThrust），
-        # MPC_THR_HOVER 只是估计收敛前的初值，所以它跟实测对不上 ≠ 手感/高度问题。
-        out.append(dict(param='MPC_THR_HOVER', current=round(hov, 3),
-                        suggested=round(he if he else real, 2),
-                        reason=f'实测悬停推力 {real:.3f}（四路电机 control 均值中位）'
-                               + (f'，EKF hover_thrust_estimate {he:.3f}' if he else '')
-                               + f'，参数写 {hov:.2f}。注意 v1.18 在 EKF 估计有效（本日志 '
-                                 f'{log.hover_estimate_valid_pct():.0f}% 时间）时直接用它当悬停推力，'
-                                 f'MPC_THR_HOVER 只是收敛前的初值——改它只是让起飞那几秒更准，'
-                                 f'不是这次手感问题的原因', confidence='低'))
+    # 同一参数两边都给了可执行数值：取更保守（更小）的那个，理由合并
+    # （例：MPC_JERK_MAX —— px4calc 按水平轨迹 jerk p99 给一档，px4gain 按回杆推力斜率给一档；斜率判据更严时用它的）
+    idx = {g['param']: k for k, g in enumerate(out) if isinstance(g.get('suggested'), (int, float))}
+    for g in sugs:
+        k = idx.get(g['param'])
+        if k is not None and isinstance(g.get('suggested'), (int, float)):
+            c = out[k]
+            if float(g['suggested']) < float(c['suggested']):
+                g = dict(g)
+                g['reason'] = (f'{g.get("reason", "")}。另：按水平轨迹 jerk 分位（px4calc）本可给 '
+                               f'{c["suggested"]:g}（见参数体检 MPC_JERK_MAX 行），取更保守的 {g["suggested"]:g}')
+                out[k] = g
+            continue
+        out.append(g)
 
     return out
 
@@ -729,50 +785,74 @@ def findings(log, meta_, vib, mot, bat, att, audit_, th, rate=None, delay=None, 
                         evidence=f'水平松杆→开始减速的延迟中位 {jm["brake_onset"]:.2f} s（{jm["n_h"]} 次有效，判据 ≤0.4 s）；'
                                  f'回杆推力斜率仅 {jm["slew_med"]:.2f} /s，MPC_JERK_MAX={p.get("MPC_JERK_MAX", float("nan")):.0f}',
                         action='按建议表把 MPC_JERK_MAX 提一档（单步最多一倍），升完看回杆推力斜率不超过 2 /s'))
-    # 陀螺陷波：在机 FFT 看到谐振峰；按“陷波开没开”给不同结论
+    # 陀螺陷波：按 px4calc.filters 的峰簇/覆盖判定给结论（多峰簇时不再拿「主峰」一刀切）
+    calc_info = getattr(log, '_calc_info', None)
+    if calc_info is None:
+        try:
+            from . import px4calc
+            _, calc_info = px4calc.compute(log, vib=vib, mot=mot)
+            log._calc_info = calc_info
+        except Exception:                               # noqa: BLE001
+            calc_info = {}
     gfft = log.ds.get('gyro_fft')
+    fc = (calc_info or {}).get('filters') or {}
+    bands = fc.get('bands') or []
     if gfft and gfft.get('hz'):
-        hz0 = gfft['hz']
+        hz0 = float(max(b['hz'] for b in bands)) if bands else float(gfft['hz'])
         _dnf = int(p.get('IMU_GYRO_DNF_EN', 0) or 0)
         _nf0 = float(p.get('IMU_GYRO_NF0_FRQ', 0) or 0)
         _nbw = float(p.get('IMU_GYRO_NF0_BW', 20) or 20)
+        _nf1 = float(p.get('IMU_GYRO_NF1_FRQ', 0) or 0)
+        _nbw1 = float(p.get('IMU_GYRO_NF1_BW', 20) or 20)
         verify = (f'验证方式：SDLOG_PROFILE 加高率位复飞一小段，看高率记录的 vehicle_angular_velocity '
                   f'在 {hz0:.0f} Hz 处是否被压下去；accel_vibration_metric 是加速度侧指标、'
                   f'在机 FFT 峰是原始陀螺算的，两者都不随陀螺陷波变化，别拿它们验收')
-        ev_fft = (f'sensor_gyro_fft 主峰 {hz0:.0f} Hz（各轴 {gfft["axis_hz"]}）、'
-                  f'SNR {gfft["snr_db"]:.0f} dB，{gfft["n"]} 个采样')
-        if _dnf == 0 and not _nf0:
+        band_s = '、'.join(f'{b["hz"]:.0f} Hz（p5–p95 {b["p5"]:.0f}–{b["p95"]:.0f}，占总峰 {100 * b["share"]:.0f}%'
+                           + (f'，{b["by"]} 覆盖' if b.get('by') else '，未覆盖') + '）' for b in bands[:3])
+        ev_fft = (f'sensor_gyro_fft {gfft["n"]} 个采样、SNR 中位 {gfft["snr_db"]:.0f} dB、'
+                  f'有效峰占比 {100 * float(fc.get("valid_frac") or 0):.0f}%' + ('；峰簇：' + band_s if band_s else ''))
+        verdict = fc.get('verdict')
+        if verdict in ('suggest_static', 'suggest_dnf'):
+            act = ('按建议表开静态陷波（NF0_FRQ/NF0_BW）——峰稳定但 FFT 有效峰/SNR 对动态跟踪不宽裕，'
+                   '静态更可靠；' if verdict == 'suggest_static' else
+                   '按建议表开动态陷波 IMU_GYRO_DNF_EN 0→2（bit1=用在机 FFT 找峰）；')
             out.append(dict(level='warn', title='陀螺有谐振峰但陷波没开（在机 FFT 实测）',
                             evidence=ev_fft + f'；IMU_GYRO_FFT_EN={int(p.get("IMU_GYRO_FFT_EN", 0) or 0)}（在算峰）但 '
                                               f'IMU_GYRO_DNF_EN={_dnf}、IMU_GYRO_NF0_FRQ={_nf0:g} —— 峰没被压',
-                            action=f'把陀螺动态陷波打开：IMU_GYRO_DNF_EN 0→2（bit1=用在机 FFT 找峰）；'
-                                   f'或静态陷波 IMU_GYRO_NF0_FRQ={hz0:.0f}、IMU_GYRO_NF0_BW=25；' + verify))
+                            action=act + verify))
+        elif verdict == 'suggest_nf1':
+            out.append(dict(level='warn', title='陀螺陷波只覆盖了主峰簇，第二个峰簇没压',
+                            evidence=ev_fft + f'；当前 IMU_GYRO_NF0_FRQ={_nf0:g}（BW {_nbw:g}）、NF1={_nf1:g}',
+                            action='按建议表加第二个静态陷波 IMU_GYRO_NF1_FRQ/NF1_BW；' + verify))
         else:
             on = '、'.join(x for x in [
                 (f'IMU_GYRO_DNF_EN={_dnf}' if _dnf > 0 else ''),
-                (f'IMU_GYRO_NF0_FRQ={_nf0:g} Hz（BW {_nbw:g} Hz）' if _nf0 > 0 else '')] if x)
-            aligned = (_dnf > 0) or (abs(_nf0 - hz0) <= max(_nbw * 0.75, 5.0))
-            if aligned:
-                out.append(dict(level='info', title='陀螺陷波已开，与在机 FFT 主峰对照',
-                                evidence=ev_fft + f'；当前已启用：{on}',
-                                action='陀螺陷波已开，不用再动。' + verify))
-            else:
-                out.append(dict(level='warn', title='陀螺陷波已开，但中心频率偏离在机 FFT 主峰',
-                                evidence=ev_fft + f'；当前已启用：{on}，与主峰差 {abs(_nf0 - hz0):.0f} Hz',
-                                action=f'把 IMU_GYRO_NF0_FRQ 调到 {hz0:.0f} Hz 附近（或改用 IMU_GYRO_DNF_EN=2 自动跟踪）；'
-                                       + verify))
+                (f'IMU_GYRO_NF0_FRQ={_nf0:g} Hz（BW {_nbw:g} Hz）' if _nf0 > 0 else ''),
+                (f'IMU_GYRO_NF1_FRQ={_nf1:g} Hz（BW {_nbw1:g} Hz）' if _nf1 > 0 else '')] if x)
+            notes = '；'.join(fc.get('notes') or [])
+            _weak = next((b for b in bands if b.get('by') is None and b.get('amp_post') is not None), None) \
+                if verdict == 'ok_secondary_weak' else None
+            _hr = (fc.get('cutoff_info') or {}).get('high_rate') or {}
+            verify_hr = (f'本日志已含高率陀螺（{_hr.get("fs", 0):.0f} Hz）：陷波后的 vehicle_angular_velocity '
+                         f'直接量到各峰簇的剩余幅值（见上）；accel_vibration_metric 是加速度侧指标、'
+                         f'在机 FFT 峰是原始陀螺算的，两者都不随陀螺陷波变化，别拿它们验收'
+                         if _hr.get('fs') else verify)
+            out.append(dict(level='info',
+                            title='陀螺陷波已开，与在机 FFT 峰簇对照'
+                                  + (f'（未覆盖峰簇 {_weak["hz"]:.0f} Hz 陷波后仅 {_weak["amp_post"]:.2f} deg/s，不必加 NF1）'
+                                     if _weak else ''),
+                            evidence=ev_fft + f'；当前已启用：{on or "无"}' + (f'；{notes}' if notes else ''),
+                            action='陀螺陷波这一格不用再动。' + verify_hr))
+    hv_calc = (calc_info or {}).get('hover') or {}
     hov = p.get('MPC_THR_HOVER')
-    if mot and hov and mot.get('hover_throttle'):
-        real = mot['hover_throttle']
-        if abs(real - hov) > 0.03:
-            he = log.hover_estimate()
-            out.append(dict(level='info', title='MPC_THR_HOVER（初值）与实测悬停推力有差，不是主因',
-                            evidence=f'参数写 {hov:.2f}，四路电机输出均值中位 {real:.3f}'
-                                     + (f'，EKF hover_thrust_estimate {he:.3f}' if he else '')
-                                     + f'；v1.18 在 EKF 估计有效（{log.hover_estimate_valid_pct():.0f}% 时间）时'
-                                       f'直接拿它当悬停推力，参数只当收敛前的初值',
-                            action='次要项：想对齐可以按 EKF 值改（见建议表，把握 低），'
-                                   '不改不影响定高/定点的稳；不要把它当成手感问题的原因'))
+    if hv_calc.get('verdict') == 'diff' and hov:
+        out.append(dict(level='info', title='MPC_THR_HOVER（初值）与实测悬停推力有差，不是主因',
+                        evidence=f'参数写 {hov:.2f}；实测中位 {hv_calc.get("measured"):.3f}'
+                                 f'（EKF {hv_calc.get("he")}、推力设定 {hv_calc.get("tsp")}、电机均值 {hv_calc.get("motor")}）；'
+                                 f'v1.18 在 EKF 估计有效（{log.hover_estimate_valid_pct():.0f}% 时间）时'
+                                 f'直接拿它当悬停推力，参数只当收敛前的初值',
+                        action='次要项：想对齐可按建议表改（把握 低），不改不影响定高/定点的稳；'
+                               '不要把它当成手感问题的原因'))
     hv = hover_metrics(log)
     if hv:
         rr, rp = hv.get('rate_roll_rms', 0), hv.get('rate_pitch_rms', 0)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smarttune"
-version = "0.9.7"
+version = "0.9.8"
 description = "ArduPilot .bin / PX4 .ulg 日志离线分析：质量门、振动、速率环、参数体检"
 readme = "README.md"
 requires-python = ">=3.8"

@@ -195,9 +195,13 @@ def _px4_att_rows(s):
     ff = params.get('MC_REF_FF')
     sg = _sug(s, 'MC_REF_FF')
     if sg is not None:
-        out.append(_row('姿态环（外环）', 'MC_REF_FF', PX4_MEANING['MC_REF_FF'], ff, defs.get('MC_REF_FF'),
-                        'adjust', sg.get('reason', ''), suggested=_fmt(sg.get('suggested')),
-                        confidence=sg.get('confidence', ''), fallback='嫌硬再 0.2；还嫌肉回 0.5'))
+        if isinstance(sg.get('suggested'), str):
+            out.append(_row('姿态环（外环）', 'MC_REF_FF', PX4_MEANING['MC_REF_FF'], ff, defs.get('MC_REF_FF'),
+                            'ok', sg.get('reason', ''), confidence=sg.get('confidence', '')))
+        else:
+            out.append(_row('姿态环（外环）', 'MC_REF_FF', PX4_MEANING['MC_REF_FF'], ff, defs.get('MC_REF_FF'),
+                            'adjust', sg.get('reason', ''), suggested=_fmt(sg.get('suggested')),
+                            confidence=sg.get('confidence', ''), fallback='嫌硬再 0.2；还嫌肉回 0.5'))
     else:
         out.append(_row('姿态环（外环）', 'MC_REF_FF', PX4_MEANING['MC_REF_FF'], ff, defs.get('MC_REF_FF'),
                         'ok' if ff is not None and float(ff) < 0.6 else 'warn',

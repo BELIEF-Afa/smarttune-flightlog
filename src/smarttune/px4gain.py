@@ -574,6 +574,32 @@ def suggest(log, hover, rate, delay, th, vib_bad, max_step=0.10):
     js, jinfo = jerk_suggest(log)
     info['jerk'] = jinfo
     out.extend(js)
+    # ---- 参考模型前馈 MC_REF_FF：独立于速率环辨识/振动门，按本日志静悬实测判是否真在放大抖动 ----
+    ref_ff = log.parm.get('MC_REF_FF')
+    if ref_ff is not None and float(ref_ff) >= 0.6:
+        rr = ar = None
+        if hover and hover.get('rate_roll_rms') is not None:
+            rr = max(hover.get('rate_roll_rms') or 0, hover.get('rate_pitch_rms') or 0)
+            if hover.get('att_roll_rms') is not None:
+                ar = max(hover.get('att_roll_rms') or 0, hover.get('att_pitch_rms') or 0)
+        ev = f'MC_REF_FF={float(ref_ff):.2f}（默认 0，≥0.6 属偏硬区间）'
+        att_txt = (f'姿态跟踪 {hover.get("att_roll_rms", 0):.2f}/{hover.get("att_pitch_rms", 0):.2f}°（判据 ≤2）'
+                   if ar is not None else '姿态跟踪未量到（缺 ATT 数据）')
+        if rr is not None and rr <= 5.0 and (ar is None or ar <= 2.0):
+            out.append(dict(param='MC_REF_FF', current=round(float(ref_ff), 2), suggested='保持',
+                            reason=f'{ev}；但本日志静悬实测速率环 RMS '
+                                   f'{hover.get("rate_roll_rms", 0):.1f}/{hover.get("rate_pitch_rms", 0):.1f} deg/s（判据 ≤5）、'
+                                   f'{att_txt}——没看到被放大，证据不支持为此降它。'
+                                   f'嫌手感发硬/位置模式抖可试 0.35，复飞对比同一组指标',
+                            confidence='中'))
+        else:
+            evid = (f'{ev}：参考模型前馈把目标角加速度直接灌进速率环，0.5–2 Hz 的指令抖动会被放大；'
+                    + (f'本日志静悬速率 RMS {hover.get("rate_roll_rms", 0):.1f}/{hover.get("rate_pitch_rms", 0):.1f} deg/s、'
+                       f'{att_txt}，超经验线（5 deg/s 或 2°）。'
+                       if rr is not None else '本日志没有静悬段，量不到静悬抖动。')
+                    + '建议先降到 0.35 复飞看抖动；还嫌硬再 0.2')
+            out.append(dict(param='MC_REF_FF', current=round(float(ref_ff), 2), suggested=0.35,
+                            reason=evid, confidence='中' if rr is not None else '低'))
     if not rate:
         info['gate_fail'].append('没有速率环数据')
         return out, info
@@ -597,15 +623,6 @@ def suggest(log, hover, rate, delay, th, vib_bad, max_step=0.10):
             info['soft'].append(f'静悬姿态跟踪 {ar:.1f}° > 2')
     else:
         info['soft'].append('没有静悬段')
-
-    # ---- 参考模型前馈 MC_REF_FF（"太硬 / GPS 模式抖" 的头号嫌疑，独立于速率环辨识） ----
-    ref_ff = log.parm.get('MC_REF_FF')
-    if ref_ff is not None and ref_ff >= 0.6:
-        out.append(dict(param='MC_REF_FF', current=round(float(ref_ff), 2), suggested=0.35,
-                        reason=f'参考模型前馈开到 {ref_ff:.2f}（默认 0，上限 1）：姿态目标的 0.5–2 Hz 抖动被 '
-                               f'参考模型前馈放大后灌进速率环，静悬时表现为“太硬 + 位置模式抖”。'
-                               f'先降到 0.35 复飞看抖动；还嫌硬再 0.2（这条是规则，不是本份日志算出来的数）',
-                        confidence='中'))
 
     td = 1.0 / (2 * np.pi * float(log.parm.get('IMU_DGYRO_CUTOFF', 20.0) or 20.0))
     at = _autotune_gains(log)
@@ -739,7 +756,7 @@ COVERAGE = [
      'accel_vibration_metric p95、削顶、电机顶限时间占比'),
     ('速率环 P / I / D（横滚、俯仰）', '闭环辨识 + 模型设计', 'checked',
      'K、τ、PM、Smax、阶跃过冲；现值三条都过就「保持」'),
-    ('MC_REF_FF（参考模型前馈）', '规则', 'checked', '≥0.6 → 0.35（太硬/GPS 模式抖的头号原因）'),
+    ('MC_REF_FF（参考模型前馈）', '规则 + 静悬实测', 'checked', '≥0.6 时按本日志静悬速率 RMS（≤5 deg/s）与姿态跟踪（≤2°）判：未超线→保持；超线→降到 0.35'),
     ('MPC_JERK_MAX（竖向油门 + 水平刹车）', '斜率 / 刹车延迟', 'checked',
      '回杆推力斜率判据 ≤2.0 /s；松杆→开始减速判据 ≤0.4 s'),
     ('MPC_THR_HOVER', '实测悬停推力', 'checked',

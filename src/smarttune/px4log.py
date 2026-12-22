@@ -665,6 +665,20 @@ def hover_metrics(log):
     return out
 
 
+def _notch_verify_text(cutoff_info, verify_default):
+    """陷波验收句：只有日志里真有高率陀螺（记录率 ≥150 Hz 且量到了 hf_max）才说能直接量剩余幅值。
+
+    47 Hz 之类低率记录奈奎斯特只有 24 Hz，看不到 77/141 Hz 的峰，不能写「已含高率陀螺」。
+    """
+    _hr = (cutoff_info or {}).get('high_rate') or {}
+    fs = float(_hr.get('fs') or 0)
+    if fs >= 150.0 and _hr.get('hf_max') is not None:
+        return (f'本日志已含高率陀螺（{fs:.0f} Hz）：陷波后的 vehicle_angular_velocity '
+                f'直接量到各峰簇的剩余幅值（见上）；accel_vibration_metric 是加速度侧指标、'
+                f'在机 FFT 峰是原始陀螺算的，两者都不随陀螺陷波变化，别拿它们验收')
+    return verify_default
+
+
 def audit(log, th, defs):
     p = log.parm
     out = []
@@ -678,9 +692,9 @@ def audit(log, th, defs):
                                      f'D 相对 P 偏大，会放大高频振动进入电机输出'))
     ff = p.get('MC_REF_FF')
     if ff and ff >= 0.6:
-        out.append(dict(level='warn',
-                        text=f'MC_REF_FF = {ff:.2f}（默认 0）：参考模型前馈开得越大，杆量→姿态指令越“硬”，'
-                             f'静悬时对噪声的放大也越大；≥0.6 建议降到 0.35 复飞（<0.6 视为安全范围，不再提示）'))
+        out.append(dict(level='info',
+                        text=f'MC_REF_FF = {ff:.2f}（默认 0）：≥0.6 属偏硬区间；是否真放大抖动按本日志静悬实测判'
+                             f'（见参数体检「姿态环（外环）」MC_REF_FF 行 / 建议表），不按阈值一刀切'))
     alt = p.get('MPC_ALT_MODE'); ref = p.get('EKF2_HGT_REF')
     if alt is not None and ref is not None and int(alt) == 2 and int(ref) == 1:
         out.append(dict(level='info',
@@ -832,11 +846,7 @@ def findings(log, meta_, vib, mot, bat, att, audit_, th, rate=None, delay=None, 
             notes = '；'.join(fc.get('notes') or [])
             _weak = next((b for b in bands if b.get('by') is None and b.get('amp_post') is not None), None) \
                 if verdict == 'ok_secondary_weak' else None
-            _hr = (fc.get('cutoff_info') or {}).get('high_rate') or {}
-            verify_hr = (f'本日志已含高率陀螺（{_hr.get("fs", 0):.0f} Hz）：陷波后的 vehicle_angular_velocity '
-                         f'直接量到各峰簇的剩余幅值（见上）；accel_vibration_metric 是加速度侧指标、'
-                         f'在机 FFT 峰是原始陀螺算的，两者都不随陀螺陷波变化，别拿它们验收'
-                         if _hr.get('fs') else verify)
+            verify_hr = _notch_verify_text(fc.get('cutoff_info'), verify)
             out.append(dict(level='info',
                             title='陀螺陷波已开，与在机 FFT 峰簇对照'
                                   + (f'（未覆盖峰簇 {_weak["hz"]:.0f} Hz 陷波后仅 {_weak["amp_post"]:.2f} deg/s，不必加 NF1）'

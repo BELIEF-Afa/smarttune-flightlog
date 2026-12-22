@@ -461,5 +461,50 @@ class TestPx4Calc(unittest.TestCase):
         self.assertEqual(r['status'], 'unjudged')
 
 
+    def test_notch_verify_text_requires_high_rate(self):
+        """47 Hz 陀螺（奈奎斯特 24 Hz）不能写成「本日志已含高率陀螺」。"""
+        from smarttune import px4log
+        self.assertEqual(px4log._notch_verify_text({'high_rate': {'fs': 47.0}}, 'FB'), 'FB')
+        # 就算 high_rate 里混进了 hf_max，fs<150 也不许声称已含高率
+        self.assertEqual(px4log._notch_verify_text({'high_rate': {'fs': 47.0, 'hf_max': 0.6}}, 'FB'), 'FB')
+        self.assertEqual(px4log._notch_verify_text(None, 'FB'), 'FB')
+        t = px4log._notch_verify_text({'high_rate': {'fs': 199.0, 'hf_max': 0.6}}, 'FB')
+        self.assertIn('本日志已含高率陀螺（199 Hz）', t)
+
+    def test_ref_ff_judged_by_hover_not_vibration_gate(self):
+        """MC_REF_FF 在硬门槛之前按静悬实测判：未超线→保持，超线→0.35；振动超标不拦它。"""
+        from types import SimpleNamespace
+        from smarttune import px4gain
+        orig = px4gain.jerk_suggest
+        px4gain.jerk_suggest = lambda log: ([], {})
+        try:
+            log = SimpleNamespace(parm={'MC_REF_FF': 0.6}, ds={})
+            ok = {'seconds': 50.6, 'rate_roll_rms': 3.8, 'rate_pitch_rms': 4.2,
+                  'att_roll_rms': 0.39, 'att_pitch_rms': 0.43}
+            sugs, info = px4gain.suggest(log, ok, {'x': 1}, None, None, True)
+            g = next(x for x in sugs if x['param'] == 'MC_REF_FF')
+            self.assertEqual(g['suggested'], '保持')
+            self.assertIn('振动超标', ' '.join(info['gate_fail']))    # 门照样拦 PID，但不影响 MC_REF_FF
+            bad = dict(ok, rate_roll_rms=6.3)
+            sugs, info = px4gain.suggest(log, bad, {'x': 1}, None, None, True)
+            g = next(x for x in sugs if x['param'] == 'MC_REF_FF')
+            self.assertEqual(g['suggested'], 0.35)
+            # 没有静悬段 / 没有速率环数据时也照样出 MC_REF_FF（在 `if not rate` 提前返回之前）
+            sugs, info = px4gain.suggest(log, {'seconds': 0}, None, None, None, True)
+            g = next(x for x in sugs if x['param'] == 'MC_REF_FF')
+            self.assertEqual(g['suggested'], 0.35)
+            self.assertEqual(g['confidence'], '低')
+        finally:
+            px4gain.jerk_suggest = orig
+        # 参数体检：保持 → 合格（不再是 warn）
+        from smarttune import paramcheck
+        s = {'params': {'MC_REF_FF': 0.6}, 'defaults': {'MC_REF_FF': 0.0},
+             'hover': {'seconds': 50.6, 'att_roll_rms': 0.39, 'att_pitch_rms': 0.43},
+             'suggestions': [{'param': 'MC_REF_FF', 'suggested': '保持', 'reason': 'r', 'confidence': '中'}]}
+        rows = paramcheck._px4_att_rows(s)
+        r = next(x for x in rows if x['name'] == 'MC_REF_FF')
+        self.assertEqual(r['status'], 'ok')
+
+
 if __name__ == '__main__':
     unittest.main()
